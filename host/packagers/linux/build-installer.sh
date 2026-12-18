@@ -169,6 +169,9 @@ mkdir -p "$STAGING_DIR${INSTALL_DIR}" "$NORM_SCRIPTS_DIR" "$OUTPUT_DIR"
 echo "[2/4] Preparing deterministic installer payload..."
 cp -R "$DIST_DIR/." "$STAGING_DIR${INSTALL_DIR}/"
 chmod 0755 "$STAGING_DIR${INSTALL_DIR}/$EXE_NAME"
+# The build runner's libstdc++ shadows the system runtime via PyInstaller.
+# It lacks GLIBCXX_3.4.32, so even recent desktops cannot load IDPlug.
+rm -f "$STAGING_DIR${INSTALL_DIR}/_internal/libstdc++.so.6"
 
 # Include standalone uninstall helper with LF line endings
 if [ -f "$UNINSTALL_SCRIPT" ]; then
@@ -225,10 +228,24 @@ RPM_FILE="$OUTPUT_DIR/${APP_NAME}-${APP_VERSION}-${ITERATION}.x86_64.rpm"
 if $BUILD_DEB; then
     echo "[3/4] Building .deb package..."
     rm -f "$DEB_FILE"
+    # Qt (XCB/Wayland) and both vendor modules load system libraries that
+    # PyInstaller does not bundle. --version alone never imports the GUI.
     fpm \
         --output-type deb \
         --package "$DEB_FILE" \
         --depends "libxcb1" \
+        --depends "libstdc++6" \
+        --depends "libgl1" \
+        --depends "libegl1" \
+        --depends "libxcb-icccm4" \
+        --depends "libxcb-keysyms1" \
+        --depends "libxcb-shape0" \
+        --depends "libxcb-xkb1" \
+        --depends "libxkbcommon-x11-0" \
+        --depends "libwayland-client0" \
+        --depends "libwayland-cursor0" \
+        --depends "libwayland-egl1" \
+        --depends "libpcsclite1" \
         --depends "util-linux" \
         --deb-priority "optional" \
         --deb-compression "xz" \
@@ -253,6 +270,18 @@ if $BUILD_RPM; then
         --output-type rpm \
         --package "$RPM_FILE" \
         --depends "libxcb" \
+        --depends "libstdc++.so.6()(64bit)" \
+        --depends "libGL.so.1()(64bit)" \
+        --depends "libEGL.so.1()(64bit)" \
+        --depends "libxcb-icccm.so.4()(64bit)" \
+        --depends "libxcb-keysyms.so.1()(64bit)" \
+        --depends "libxcb-shape.so.0()(64bit)" \
+        --depends "libxcb-xkb.so.1()(64bit)" \
+        --depends "libxkbcommon-x11.so.0()(64bit)" \
+        --depends "libwayland-client.so.0()(64bit)" \
+        --depends "libwayland-cursor.so.0()(64bit)" \
+        --depends "libwayland-egl.so.1()(64bit)" \
+        --depends "libpcsclite.so.1()(64bit)" \
         --depends "/usr/bin/setpriv" \
         --rpm-digest "sha256" \
         --rpm-compression "xz" \
