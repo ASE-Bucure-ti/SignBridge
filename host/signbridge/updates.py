@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from signbridge.config import APP_VERSION, is_frozen, resource_path
@@ -52,13 +53,29 @@ class Release:
     expires: int
 
 
-def verify_manifest(raw: bytes, public_key: bytes, system: str, installed: str) -> Release | None:
+def read_release_key(path: Path) -> bytes:
+    encoded = path.read_text(encoding="ascii").strip()
+    if not re.fullmatch("[0-9a-f]{64}", encoded):
+        raise ValueError("Invalid Ed25519 release key")
+    return bytes.fromhex(encoded)
+
+
+def verify_manifest(raw: bytes, public_keys: tuple[bytes, ...], system: str, installed: str) -> Release | None:
     if len(raw) > 16384:
         raise ValueError("Manifest too large")
     envelope = json.loads(raw)
     payload = base64.b64decode(envelope["payload"], validate=True)
     signature = base64.b64decode(envelope["signature"], validate=True)
-    Ed25519PublicKey.from_public_bytes(public_key).verify(signature, CONTEXT + payload)
+    # Only the installed keys are trusted. Neither the feed nor the browser
+    # selects the key or supplies new trust material.
+    for public_key in public_keys:
+        try:
+            Ed25519PublicKey.from_public_bytes(public_key).verify(signature, CONTEXT + payload)
+            break
+        except InvalidSignature:
+            continue
+    else:
+        raise InvalidSignature("Untrusted release")
     data = json.loads(payload)
     if data["schema"] != 1 or type(data["expires"]) is not int or data["expires"] <= time.time():
         raise ValueError("Incompatible or expired update")
@@ -166,9 +183,9 @@ def launch_installer(path: Path, system: str) -> subprocess.Popen:
 class UpdateCheck:
     """Stage asynchronously. Only the reader lock owner can hand off after Qt exits."""
 
-    def __init__(self, directory: Path, public_key: bytes, system: str, installed: str):
+    def __init__(self, directory: Path, public_keys: tuple[bytes, ...], system: str, installed: str):
         self.directory = directory
-        self.public_key = public_key
+        self.public_keys = public_keys
         self.system = system
         self.installed = installed
         self.ready: tuple[Path, Release] | None = None
@@ -187,7 +204,7 @@ class UpdateCheck:
                 if old.stat().st_mtime < time.time() - INTERVAL:
                     shutil.rmtree(old, ignore_errors=True)
             manifest = b"".join(_download(FEED, 16384))
-            update = verify_manifest(manifest, self.public_key, self.system, self.installed)
+            update = verify_manifest(manifest, self.public_keys, self.system, self.installed)
             if not update:
                 stamp.touch()
                 return
@@ -250,11 +267,12 @@ def start_check() -> UpdateCheck | None:
     if not is_frozen() or system not in ("Windows", "Darwin") or os.getenv("SIGNBRIDGE_NO_UPDATE") == "1":
         return None
     try:
-        key = bytes.fromhex(resource_path("release.pub").read_text(encoding="ascii").strip())
-        Ed25519PublicKey.from_public_bytes(key)
+        keys = tuple(read_release_key(resource_path(name)) for name in ("release.pub", "release-backup.pub"))
+        if keys[0] == keys[1]:
+            raise ValueError("Expected distinct primary and recovery keys")
     except (OSError, ValueError):
-        logger.warning("No release trust key; updates disabled for this build")
+        logger.warning("Missing or invalid release keys; updates disabled for this build")
         return None
-    check = UpdateCheck(Path.home() / ".signbridge" / "updates", key, system, APP_VERSION)
+    check = UpdateCheck(Path.home() / ".signbridge" / "updates", keys, system, APP_VERSION)
     threading.Thread(target=check.stage, name="update-check", daemon=True).start()
     return check

@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from packagers import release_manifest as release
@@ -21,6 +22,7 @@ class ReleaseFixture(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         self.public = root / "release.pub"
+        self.backup = root / "release-backup.pub"
         self.output = root / "update.json"
         self.installer = root / "SignBridge-Setup-1.1.0.exe"
         self.installer.write_bytes(b"test fixture")
@@ -36,8 +38,8 @@ class ReleaseFixture(unittest.TestCase):
             release.main()
 
     def check_manifest(self):
-        result = release.verify_manifest(self.output.read_bytes(), bytes.fromhex(self.public.read_text()),
-                                         "Windows", "1.0.0")
+        trusted = (release.read_release_key(self.public), release.read_release_key(self.backup))
+        result = release.verify_manifest(self.output.read_bytes(), trusted, "Windows", "1.0.0")
         self.assertEqual(result.name, self.installer.name)
 
 
@@ -49,6 +51,7 @@ class ReleaseTests(ReleaseFixture):
             self.assertIn(b"ENCRYPTED PRIVATE KEY", key.read_bytes())
             with self.assertRaises(SystemExit):
                 self.cli("--key", str(key), "init")
+            self.cli("--key", str(key.with_name("backup.pem")), "init", "--backup")
             self.cli("--key", str(key), *self.args)
             self.check_manifest()
 
@@ -66,6 +69,7 @@ class PivTests(ReleaseFixture):
                        self.session.get_management_key_metadata):
             method.return_value.default_value = False
         self.slot = self.session.get_slot_metadata.return_value
+        self.slot.generated = True
         self.slot.key_type = piv.KEY_TYPE.ED25519
         self.slot.public_key = self.key.public_key()
         self.slot.pin_policy = piv.PIN_POLICY.ALWAYS
@@ -73,14 +77,22 @@ class PivTests(ReleaseFixture):
         self.session.sign.side_effect = lambda slot, kind, data, digest: self.key.sign(data)
         device = Mock()
         device.open_connection.return_value = nullcontext()
-        self.enterContext(patch.object(piv, "list_all_devices", return_value=[(device, None)]))
+        self.devices = self.enterContext(patch.object(piv, "list_all_devices", return_value=[(device, Mock(serial=12345))]))
         self.enterContext(patch.object(piv, "PivSession", return_value=self.session))
         self.pin = self.enterContext(patch("getpass.getpass", return_value="test input"))
+        self.ykman = self.enterContext(patch.object(piv.subprocess, "run"))
+        self.enterContext(patch.object(sys.stdout, "isatty", return_value=True))
+        self.enterContext(patch.dict(piv.os.environ, CI=""))
 
-    def test_bind_without_pin_then_verify_approved_signature(self):
+    def prepare_pair(self):
         self.cli("--piv", "init", answer="BIND")
-        self.pin.assert_not_called()
-        self.session.sign.assert_not_called()
+        self.assertTrue(self.session.sign.call_args.args[2].startswith(b"SignBridge PIV enrollment v1\0"))
+        self.backup.write_text(Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
+        self.session.reset_mock()
+        self.pin.reset_mock()
+
+    def test_bind_then_verify_approved_signature(self):
+        self.prepare_pair()
         self.cli("--piv", *self.args)
         self.check_manifest()
         self.session.verify_pin.assert_called_once()
@@ -90,7 +102,7 @@ class PivTests(ReleaseFixture):
         self.assertTrue(data.startswith(release.CONTEXT))
 
     def test_refuse_wrong_card_or_cancel_before_pin(self):
-        self.cli("--piv", "init", answer="BIND")
+        self.prepare_pair()
         with self.assertRaises(SystemExit):
             self.cli("--piv", *self.args, answer="CANCEL")
         self.slot.public_key = Ed25519PrivateKey.generate().public_key()
@@ -108,7 +120,7 @@ class PivTests(ReleaseFixture):
         self.assertFalse(self.public.exists())
 
     def test_pin_failure_is_not_retried(self):
-        self.cli("--piv", "init", answer="BIND")
+        self.prepare_pair()
         self.session.verify_pin.side_effect = self.piv.InvalidPinError(2)
         with self.assertRaises(SystemExit):
             self.cli("--piv", *self.args)
@@ -117,9 +129,58 @@ class PivTests(ReleaseFixture):
         self.assertFalse(self.output.exists())
 
     def test_invalid_signature_not_written(self):
-        self.cli("--piv", "init", answer="BIND")
+        self.prepare_pair()
         self.session.sign.side_effect = None
         self.session.sign.return_value = bytes(64)
         with self.assertRaises(InvalidSignature):
             self.cli("--piv", *self.args)
         self.assertFalse(self.output.exists())
+
+    def simulate_empty_slot(self):
+        self.session.get_slot_metadata.side_effect = self.piv.ApduError(b"", self.piv.SW.REFERENCE_DATA_NOT_FOUND)
+        self.session.get_certificate.side_effect = self.piv.ApduError(b"", self.piv.SW.FILE_NOT_FOUND)
+
+    def test_never_overwrite_key_or_orphan_certificate(self):
+        with self.assertRaisesRegex(SystemExit, "already has"):
+            self.cli("--piv", "provision", answer="GENERATE")
+        self.simulate_empty_slot()
+        self.session.get_certificate.side_effect = None
+        with self.assertRaisesRegex(SystemExit, "already has"):
+            self.cli("--piv", "provision", answer="GENERATE")
+        self.ykman.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_cancel_or_swap_before_generation(self):
+        self.simulate_empty_slot()
+        with self.assertRaisesRegex(SystemExit, "Cancelled"):
+            self.cli("--piv", "provision", answer="STOP")
+        self.devices.side_effect = [self.devices.return_value, [(Mock(), Mock(serial=67890))]]
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.cli("--piv", "provision", answer="GENERATE")
+        self.ykman.assert_not_called()
+
+    def test_dual_provision_and_sign_with_backup(self):
+        def generate(command, *, check):
+            self.assertTrue(check)
+            self.assertEqual(command[1:-1], ["--device", "12345", "piv", "keys", "generate", "--algorithm",
+                                             "ED25519", "--pin-policy", "ALWAYS", "--touch-policy", "ALWAYS", "9c"])
+            self.session.get_slot_metadata.side_effect = None
+            self.key = Ed25519PrivateKey.generate()
+            self.slot.public_key = self.key.public_key()
+            Path(command[-1]).write_bytes(self.slot.public_key.public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+        self.ykman.side_effect = generate
+        self.simulate_empty_slot()
+        self.cli("--piv", "provision", answer="GENERATE")
+        first = self.public.read_bytes()
+        with self.assertRaises(SystemExit):
+            self.cli("--piv", "init", "--backup", answer="BIND")
+        self.assertFalse(self.backup.exists())
+        self.simulate_empty_slot()
+        self.cli("--piv", "provision", "--backup", answer="GENERATE")
+        self.assertNotEqual(first, self.backup.read_bytes())
+        self.assertEqual(first, self.public.read_bytes())
+        self.cli("--piv", *self.args)
+        self.check_manifest()
+        self.assertEqual(self.ykman.call_count, 2)

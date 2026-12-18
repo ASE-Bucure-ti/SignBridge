@@ -9,8 +9,10 @@ Linux este în `deploy/packages/`, în proiectul intern de distribuție.
 ## 1. Identitatea pentru actualizări (o singură dată)
 
 GitHub găzduiește fișierele, dar accesul la repository nu autorizează instalarea.
-Păstrați o singură identitate Ed25519 a produsului. Alegeți **una** din variantele
-de mai jos. Nici GitHub Actions, nici GitLab CI, nici serverul de producție nu
+Pentru ASE folosiți două chei Ed25519 **independente**, fiecare generată pe
+propriul YubiKey. O singură semnătură validă de la oricare dintre cele două
+este suficientă. Nu este o schemă cu aprobare dublă; păstrați rezerva separat,
+offline, sub controlul instituției. Nici GitHub Actions, nici GitLab CI, nici serverul de producție nu
 primesc permisiuni de semnare. Folosiți o copie verificată a utilitarului pe
 stația de aprobare, nu cod neverificat dintr-un pull request.
 
@@ -31,22 +33,28 @@ din 9c lipsesc. Nu resetați aplicația și nu înlocuiți o cheie existentă. F
 PIN, PUK și cheie de administrare PIV diferite de valorile implicite. Impuneți
 politicile PIN `ALWAYS` și touch `ALWAYS` la crearea sau importul cheii.
 
-- Pentru recuperare pe un alt token, generați cheia pe o stație offline,
-  păstrați backup-ul criptat sub controlul instituției, testați restaurarea
-  și importați cheia în 9c în cadrul aceleiași proceduri offline.
-- O cheie generată direct în 9c nu se poate exporta. În lipsa unui mecanism
-  de recuperare, pierderea dispozitivului impune redistribuirea hostului.
-
-După provizionare, pe un checkout fără `release.pub`, cu un singur YubiKey conectat:
+Într-o consolă locală privată, cu **un singur YubiKey** conectat, rulați prima
+comandă și așteptați confirmarea reușitei. Înlocuiți dispozitivul cu rezerva,
+apoi rulați a doua comandă. Cheia de pe primul dispozitiv nu se exportă.
 
 ```powershell
-& $approval .\packagers\release_manifest.py --piv init
+& $approval .\packagers\release_manifest.py --piv provision
+# Numai după schimbarea dispozitivului:
+& $approval .\packagers\release_manifest.py --piv provision --backup
 ```
 
-`--piv init` doar citește cheia publică din 9c; nu generează și nu scrie nimic
-pe card. Verificați cheia afișată față de evidența de la provizionare înainte
-de `BIND`. În repository intră numai `host/release.pub`. Dacă există deja,
-comparați-l separat, nu îl ștergeți pentru a forța inițializarea.
+Verificați dispozitivul înainte de `GENERATE`. Nu îl schimbați în timpul comenzii.
+`ykman` solicită local autentificarea de administrare PIV; aceasta poate necesita
+**management key**, nu PIN-ul de utilizator. Nu încercați valori presupuse și nu
+introduceți secrete în argumente. Apoi introduceți PIN-ul PIV și atingeți tokenul
+pentru semnarea unei provocări aleatorii, distincte de orice manifest de update.
+Abia după verificare se scrie `host/release.pub`, respectiv `host/release-backup.pub`.
+Comparați valorile publice pe un canal independent înainte de commit și de build.
+
+Dacă generarea a reușit și procesul s-a întrerupt înainte de scrierea cheii publice,
+nu regenerați. Verificați proveniența cheii și folosiți `--piv init` sau
+`--piv init --backup` pe același dispozitiv. `BIND` confirmă cheia existentă și
+urmează testul de semnare. Nu folosiți `init` pentru un slot ocupat de altă aplicație.
 
 Cheia SSH/FIDO nu este implicată. Pentru Linux, subcheia OpenPGP `[S]` se
 poate păstra în aplicația OpenPGP, slotul `SIG`, separat de PIV; cheia primară
@@ -54,27 +62,17 @@ de certificare `[C]` rămâne offline. Urmați procedura din `deploy/packages/RE
 Folosiți o stație Linux cu acces la card prin GnuPG/PC-SC. Un token vizibil în
 Windows nu este automat disponibil în WSL. Pe server instalați numai cheia publică.
 
-### Alternativă: fișier PEM criptat offline
-
-Pe o stație de încredere cu Python 3.12 și dependențele din `requirements.txt`:
-
-```powershell
-.\venv\Scripts\python.exe .\packagers\release_manifest.py --key "$HOME\SignBridge-release.pem" init
-```
-
-Generați o singură cheie Ed25519 dedicată. Parola se introduce interactiv. Puneți
-cheia privată criptată și copia de rezervă în custodia ASE, separat de parolă și
-de accesul GitHub. Mutați cheia offline. Nu încărcați PEM-ul în repo, Actions,
-Azure sau `packages.ase.ro`. Verificați separat valoarea și includeți **numai**
-`host/release.pub` în sursele folosite pe toate platformele. Un build de test fără
-cheie (`SIGNBRIDGE_SIGNING=0`) nu poate instala actualizări.
+Modul `--key` cu fișiere PEM este destinat probelor izolate. Nu generați PEM-uri
+pentru cele două identități de producție. Un build fără chei (`SIGNBRIDGE_SIGNING=0`)
+nu poate instala actualizări; perechile incomplete sau duplicate opresc build-ul.
 
 ### Rotație
 
-Nu regenerați cheia la fiecare release. Pentru rotație planificată, livrați mai
-întâi versiunea care conține cheia nouă, cu un manifest semnat de cheia veche;
-planificați și migrarea clienților care sar peste ea. Dacă cheia veche se pierde
-sau este compromisă, redistribuiți un installer aprobat prin IT, independent de feed.
+Nu regenerați cheile la fiecare release. Dacă un dispozitiv se defectează,
+înlocuiți doar cheia respectivă în următorul build și semnați cu dispozitivul
+funcțional. Clienții vechi continuă să accepte ambele chei originale până la
+upgrade. Dacă suspectați compromiterea unei chei, distribuiți corecția prin IT,
+independent de feed; dacă pierdeți ambele dispozitive e necesară reinstalarea.
 
 ## 2. Validare și build
 
@@ -129,10 +127,9 @@ $approval = '.\tmp\release-tools\venv\Scripts\python.exe'
 & $approval .\packagers\release_manifest.py --piv sign 1.1.0 --windows .\installers\windows\SignBridge-Setup-1.1.0.exe --macos .\installers\macos\SignBridge-1.1.0.pkg
 ```
 
-Utilitarul compară cheia cu `release.pub` și afișează exact versiunea, hash-urile
+Utilitarul compară cheia cu perechea aprobată și afișează exact versiunea, hash-urile
 și dimensiunile ce urmează să fie semnate. După `APPROVE`, introduceți PIN-ul PIV
 în terminal și atingeți dispozitivul. O semnătură invalidă nu se salvează.
-Pentru alternativa PEM înlocuiți `--piv` cu `--key "$HOME\SignBridge-release.pem"`.
 
 Sincronizați modificările aprobate ale hostului și cheia publică în ambele
 depozite: `github` (public) și `origin` (GitLab ASE privat). Verificați separat

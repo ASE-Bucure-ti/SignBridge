@@ -44,10 +44,12 @@ if not exist "%~dp0..\..\dist\SignBridge\SignBridge.exe" (
 )
 
 if not "%SIGNBRIDGE_SIGNING%"=="0" (
-    fc /b "%~dp0..\..\release.pub" "%~dp0..\..\dist\SignBridge\_internal\release.pub" >nul
-    if errorlevel 1 (
-        echo ERROR: Missing or mismatched release public key. Rebuild the signed host.
-        exit /b 1
+    for %%K in (release.pub release-backup.pub) do (
+        fc /b "%~dp0..\..\%%K" "%~dp0..\..\dist\SignBridge\_internal\%%K" >nul
+        if errorlevel 1 (
+            echo ERROR: Missing or mismatched %%K. Rebuild the signed host.
+            exit /b 1
+        )
     )
     "%~dp0..\..\dist\SignBridge\SignBridge.exe" --version | findstr /x /c:"SignBridge v1.1.0" >nul
     if errorlevel 1 exit /b 1

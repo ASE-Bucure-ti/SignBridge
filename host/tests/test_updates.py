@@ -20,7 +20,8 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.key = Ed25519PrivateKey.generate()
-        self.public = self.key.public_key().public_bytes_raw()
+        self.backup = Ed25519PrivateKey.generate()
+        self.public = tuple(key.public_key().public_bytes_raw() for key in (self.key, self.backup))
         self.win = self.root / "SignBridge-Setup-1.10.0.exe"
         self.mac = self.root / "SignBridge-1.10.0.pkg"
         self.win.write_bytes(b"test fixture, not executable")
@@ -75,10 +76,10 @@ class UpdateTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_wrong_key_or_modified_metadata(self):
-        self.check.public_key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        self.check.public_keys = (Ed25519PrivateKey.generate().public_key().public_bytes_raw(), self.public[1])
         self.check.stage()
         self.assertIsNone(self.check.ready)
-        self.check.public_key = self.public
+        self.check.public_keys = self.public
         envelope = json.loads(self.manifest)
         payload = base64.b64decode(envelope["payload"]).replace(b"1.10.0", b"9.99.9")
         envelope["payload"] = base64.b64encode(payload).decode()
@@ -101,6 +102,31 @@ class UpdateTests(unittest.TestCase):
             self.check.handoff()
         self.verify.assert_not_called()
         self.launch.assert_not_called()
+
+    def test_recovery_key_authorizes_both_platforms(self):
+        payload = manifest_payload("1.10.0", {"Windows": self.win, "Darwin": self.mac}, 30)
+        self.manifest = sign_manifest(self.backup, payload)
+        self.check.stage()
+        self.assertEqual(self.check.ready[1].name, self.win.name)
+        mac = updates.verify_manifest(self.manifest, self.public, "Darwin", "1.9.9")
+        self.assertEqual(mac.name, self.mac.name)
+
+    def test_bundle_requires_distinct_well_formed_keys(self):
+        with patch.object(updates, "is_frozen", return_value=True), \
+                patch.object(updates.platform, "system", return_value="Windows"), \
+                patch.object(updates, "resource_path", side_effect=lambda name: self.root / name), \
+                patch.object(updates.threading, "Thread") as worker, \
+                patch.dict(os.environ, SIGNBRIDGE_NO_UPDATE="0"):
+            (self.root / "release.pub").write_text(self.public[0].hex())
+            self.assertIsNone(updates.start_check())
+            backup = self.root / "release-backup.pub"
+            for bad_value in (self.public[0].hex(), "not-a-key"):
+                backup.write_text(bad_value)
+                self.assertIsNone(updates.start_check())
+            worker.assert_not_called()
+            backup.write_text(self.public[1].hex())
+            self.assertEqual(updates.start_check().public_keys, self.public)
+            worker.return_value.start.assert_called_once()
 
     def test_local_replacement_before_launch(self):
         self.check.stage()

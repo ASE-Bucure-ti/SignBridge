@@ -78,10 +78,12 @@ echo "[1/5] PyInstaller build found."
 # ─── Code-sign the app bundle (if signing) ──────────────────────────────
 if [ "$SIGN_MODE" == "signed" ]; then
     echo "[2/5] Code-signing binaries with Developer ID..."
-    cmp release.pub "$DIST_DIR/_internal/release.pub" || {
-        echo "ERROR: Rebuild with the approved update public key."
-        exit 1
-    }
+    for key in release.pub release-backup.pub; do
+        cmp "$key" "$DIST_DIR/_internal/$key" || {
+            echo "ERROR: Rebuild with both approved update public keys."
+            exit 1
+        }
+    done
 
     : "${DEVELOPER_ID_APP:?Set DEVELOPER_ID_APP to your 'Developer ID Application: ...' identity}"
     : "${DEVELOPER_ID_INST:?Set DEVELOPER_ID_INST to your 'Developer ID Installer: ...' identity}"

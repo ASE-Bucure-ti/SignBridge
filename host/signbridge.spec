@@ -13,6 +13,7 @@ Usage:
 
 import platform
 import os
+import re
 
 # ─── Platform-specific PKCS#11 library ──────────────────────────────────────
 system = platform.system()
@@ -20,13 +21,18 @@ pkcs11_binaries = []
 update_data = []
 if system in ("Windows", "Darwin"):
     # The private release key must never enter the build environment.
-    if os.path.isfile("release.pub"):
-        with open("release.pub", encoding="ascii") as key:
-            if len(bytes.fromhex(key.read().strip())) != 32:
-                raise ValueError("Invalid Ed25519 release.pub")
-        update_data = [("release.pub", ".")]
+    key_files = ("release.pub", "release-backup.pub")
+    if any(os.path.isfile(name) for name in key_files):
+        seen = set()
+        for name in key_files:
+            with open(name, encoding="ascii") as key:
+                value = key.read().strip()
+            if not re.fullmatch("[0-9a-f]{64}", value) or value in seen:
+                raise ValueError("Expected two distinct Ed25519 release keys")
+            seen.add(value)
+            update_data.append((name, "."))
     elif os.environ.get("SIGNBRIDGE_SIGNING") != "0":
-        raise RuntimeError("Provision release.pub first, or set SIGNBRIDGE_SIGNING=0 for an unsigned development build")
+        raise RuntimeError("Provision both release keys first, or use SIGNBRIDGE_SIGNING=0 for unsigned CI")
 
 if system == "Windows":
     for dll in ("eTPKCS11.dll", "idplug-pkcs11.dll"):

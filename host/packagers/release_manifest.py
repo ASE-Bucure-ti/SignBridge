@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 HOST = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HOST))
 
-from signbridge.updates import CONTEXT, MAX_BYTES, asset_name, verify_manifest
+from signbridge.updates import CONTEXT, MAX_BYTES, asset_name, read_release_key, verify_manifest
 
 PUBLIC = HOST / "release.pub"
 
@@ -48,9 +48,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     identity = parser.add_mutually_exclusive_group(required=True)
     identity.add_argument("--key", type=Path, help="Encrypted PKCS8 key outside the repository")
-    identity.add_argument("--piv", action="store_true", help="Existing YubiKey Ed25519 PIV 9c; init only reads its public key")
+    identity.add_argument("--piv", action="store_true", help="YubiKey Ed25519 PIV 9c")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init")
+    for name, description in (("init", "Bind an existing PIV key or create an offline PEM"),
+                              ("provision", "Generate on a YubiKey with an empty 9c, then verify and bind")):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("--backup", action="store_true", help="Enroll the independent recovery key")
     sign = commands.add_parser("sign")
     sign.add_argument("version")
     sign.add_argument("--windows", type=Path)
@@ -60,37 +63,57 @@ def main():
     args = parser.parse_args()
     if (args.key and args.key.resolve().is_relative_to(HOST.parent)) or not sys.stdin.isatty():
         parser.error("Run interactively and keep the private key outside this checkout")
-    if args.command == "init" and (PUBLIC.exists() or (args.key and args.key.exists())):
-        parser.error("Refusing to overwrite an existing release identity")
+    backup = PUBLIC.with_name("release-backup.pub")
+    if args.command == "provision" and not args.piv:
+        parser.error("Provisioning requires --piv")
     if args.command == "sign":
         if args.output.exists():
             parser.error("Refusing to overwrite an existing manifest")
         artifacts = {system: path for system, path in
                      (("Windows", args.windows), ("Darwin", args.macos)) if path}
         payload = manifest_payload(args.version, artifacts, args.days)
-        public = bytes.fromhex(PUBLIC.read_text(encoding="ascii").strip())
+        trusted = (read_release_key(PUBLIC), read_release_key(backup))
+        if trusted[0] == trusted[1]:
+            parser.error("Primary and recovery keys must differ")
+    else:
+        target = backup if args.backup else PUBLIC
+        if target.exists() or target.is_symlink() or (args.key and args.key.exists()):
+            parser.error("Refusing to overwrite an existing release identity")
+        if not args.backup and backup.exists():
+            parser.error("Unexpected recovery file; verify existing identities first")
+        if args.backup and not PUBLIC.is_file():
+            parser.error("Enroll the primary key first")
+        trusted = (read_release_key(PUBLIC),) if args.backup else ()
 
+    generated = None
     with ExitStack() as stack:
         if args.piv:
             try:
-                from packagers.release_piv import open_piv
+                from packagers.release_piv import generate_on_device, open_piv
             except ImportError as exc:
                 parser.error(f"Use the dedicated YubiKey release environment: {exc}")
+            if args.command == "provision":
+                generated = generate_on_device("Backup" if args.backup else "Primary")
+                print("Key generated. If interrupted, use --piv init on this device, not provision.")
             key = stack.enter_context(open_piv())
         else:
             key = pem_key(args)
 
         actual = key.public_key().public_bytes_raw()
-        if args.command == "init":
+        if args.command != "sign":
+            if actual in trusted or (generated is not None and generated != actual):
+                parser.error("Duplicate key or card changed during enrollment")
             if args.piv:
                 print("Public key in PIV 9c:", actual.hex())
-                if input("Verify the dedicated release key independently. Type BIND: ") != "BIND":
+                if generated is None and input("Verify the dedicated key independently. Type BIND: ") != "BIND":
                     parser.error("Binding cancelled")
-            with PUBLIC.open("x", encoding="ascii") as f:
+                print("Confirm a random enrollment challenge, not a release.")
+                key.prove_possession()
+            with target.open("x", encoding="ascii", newline="\n") as f:
                 f.write(actual.hex() + "\n")
-            print("Verify recovery arrangements. Review and commit ONLY", PUBLIC)
+            print("Verified. Only public key written to", target)
             return
-        if actual != public:
+        if actual not in trusted:
             parser.error("Wrong release identity")
         print(json.dumps(json.loads(payload), indent=2))
         if input("Match these hashes against the approved, OS-signed artifacts. Type APPROVE: ") != "APPROVE":
@@ -98,7 +121,7 @@ def main():
         envelope = sign_manifest(key, payload)
 
     for system in artifacts:
-        print(verify_manifest(envelope, public, system, "0.0.0"))
+        print(verify_manifest(envelope, (actual,), system, "0.0.0"))
     with args.output.open("xb") as f:
         f.write(envelope)
 
