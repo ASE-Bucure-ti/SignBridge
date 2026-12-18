@@ -10,7 +10,7 @@ from typing import Optional
 
 # ─── App identity ───────────────────────────────────────────────────────────
 APP_NAME = "SignBridge"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 HOST_NAME = "com.ase.signer"
 PROTOCOL_VERSION = "1.0"
 

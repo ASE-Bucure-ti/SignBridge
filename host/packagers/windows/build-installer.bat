@@ -16,7 +16,7 @@ echo ========================================
 echo.
 
 set "SIGN_HELPER=%~dp0sign-artifact.bat"
-set "INSTALLER_PATH="
+set "INSTALLER_PATH=%~dp0..\..\installers\windows\SignBridge-Setup-1.1.0.exe"
 
 REM ── Locate Inno Setup compiler ────────────────────────────────────────
 set "ISCC="
@@ -43,6 +43,21 @@ if not exist "%~dp0..\..\dist\SignBridge\SignBridge.exe" (
     exit /b 1
 )
 
+if not "%SIGNBRIDGE_SIGNING%"=="0" (
+    fc /b "%~dp0..\..\release.pub" "%~dp0..\..\dist\SignBridge\_internal\release.pub" >nul
+    if errorlevel 1 (
+        echo ERROR: Missing or mismatched release public key. Rebuild the signed host.
+        exit /b 1
+    )
+    "%~dp0..\..\dist\SignBridge\SignBridge.exe" --version | findstr /x /c:"SignBridge v1.1.0" >nul
+    if errorlevel 1 exit /b 1
+    if not defined SIGNBRIDGE_SIGNTOOL set "SIGNBRIDGE_SIGNTOOL=signtool"
+)
+if not "%SIGNBRIDGE_SIGNING%"=="0" (
+    "%SIGNBRIDGE_SIGNTOOL%" verify /pa "%~dp0..\..\dist\SignBridge\SignBridge.exe"
+    if errorlevel 1 exit /b 1
+)
+
 echo [1/3] PyInstaller build found.
 
 REM ── Compile the installer ─────────────────────────────────────────────
@@ -61,9 +76,7 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
-for /f "delims=" %%F in ('dir /b /o:-d "%~dp0..\..\installers\windows\SignBridge-Setup-*.exe"') do if not defined INSTALLER_PATH set "INSTALLER_PATH=%~dp0..\..\installers\windows\%%F"
-
-if "%INSTALLER_PATH%"=="" (
+if not exist "%INSTALLER_PATH%" (
     echo ERROR: Could not locate built installer in installers\windows.
     exit /b 1
 )

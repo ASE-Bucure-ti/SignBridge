@@ -1,0 +1,139 @@
+# Build SignBridge native host binaries on GitHub-hosted runners.
+# Artifacts are unsigned CI builds — production signing stays local/manual.
+name: Build native host
+
+permissions:
+  contents: read
+
+env:
+  SIGNBRIDGE_SIGNING: "0"
+  QT_QPA_PLATFORM: offscreen
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "release/host-*"]
+    paths:
+      - "host/**"
+      - ".github/workflows/build-host.yml"
+  pull_request:
+    paths:
+      - "host/**"
+      - ".github/workflows/build-host.yml"
+
+concurrency:
+  group: build-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (amd64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test host and updater without signing or hardware
+        run: |
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/replay_safenet.py --mode current
+
+      - name: Test offline release approval with a simulated YubiKey
+        run: |
+          python -m venv "$env:RUNNER_TEMP\approval"
+          $approval = "$env:RUNNER_TEMP\approval\Scripts\python.exe"
+          & $approval -m pip install --only-binary=:all: yubikey-manager==5.9.2 requests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $approval -m unittest discover -s tests -p test_release.py -v
+
+      - name: Build PyInstaller bundle
+        run: python -m PyInstaller --clean signbridge.spec
+
+      - name: Check frozen host and compile unsigned installer
+        run: |
+          $expected = python -c "from signbridge.config import APP_VERSION; print('SignBridge v'+APP_VERSION)"
+          $actual = & .\dist\SignBridge\SignBridge.exe --version
+          if ($LASTEXITCODE -or $actual -ne $expected) { throw 'Windows version mismatch' }
+          .\packagers\windows\build-installer.bat
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignBridge-windows-amd64
+          retention-days: 3
+          path: host/dist/SignBridge/
+          if-no-files-found: error
+
+  linux:
+    name: Linux (amd64)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system deps (PyQt6 / GUI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1 \
+            libxkbcommon0 \
+            libxcb-cursor0 \
+            libdbus-1-3 \
+            libegl1
+
+      - name: Build PyInstaller bundle
+        run: |
+          chmod +x build_linux.sh
+          ./build_linux.sh
+          test "$(./dist/SignBridge/SignBridge --version)" = "$(./venv/bin/python -m signbridge --version)"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignBridge-linux-amd64
+          retention-days: 3
+          path: host/dist/SignBridge/
+          if-no-files-found: error
+
+  macos:
+    name: macOS (ARM64)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build PyInstaller bundle
+        run: |
+          chmod +x build_macos.sh
+          ./build_macos.sh
+          test "$(./dist/SignBridge/SignBridge --version)" = "$(./venv/bin/python -m signbridge --version)"
+          ./packagers/macos/build-installer.sh
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignBridge-macos
+          retention-days: 3
+          path: host/dist/SignBridge/
+          if-no-files-found: error

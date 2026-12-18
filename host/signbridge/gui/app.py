@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
@@ -37,7 +38,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QFont, QTextCursor, QIcon
 
 from signbridge.config import APP_NAME, APP_VERSION, resource_path
-from signbridge.crypto.pkcs11_manager import PKCS11Manager
+from signbridge.crypto.pkcs11_manager import DEFAULT_VENDOR_ENUM_TIMEOUT_S, PKCS11Manager, TokenSlot
 from signbridge.crypto.certificate import find_certificates, find_certificate_by_id, find_private_key, CertificateInfo
 
 try:
@@ -51,6 +52,8 @@ from signbridge.processing.engine import process_request
 from signbridge.processing.object_resolver import resolve_objects
 from signbridge.network.callbacks import send_error as send_error_callback
 from signbridge.utils.logging_setup import get_logger
+from signbridge.utils.instance import InstanceLock
+from signbridge.updates import start_check
 
 logger = get_logger("gui.app")
 
@@ -64,7 +67,9 @@ class _Signals(QObject):
     signing_complete = pyqtSignal(dict)            # response dict
     signing_error = pyqtSignal(str)                # error message
     log_message = pyqtSignal(str)
-    tokens_refreshed = pyqtSignal(list)            # list of signing-capable slots
+    tokens_refreshed = pyqtSignal(list)
+    disconnected = pyqtSignal()
+    refresh_error = pyqtSignal(str)
 
 
 # ─── Main window ────────────────────────────────────────────────────────────
@@ -79,17 +84,24 @@ class SignBridgeWindow(QMainWindow):
 
         # State
         self._current_request: dict[str, Any] | None = None
-        self._slots: list = []
         self._cancel_requested = False
         self._response_sent = False
         self._signing_in_progress = False
-        self._token_refresh_in_progress = False
+        self._refresh_worker: threading.Thread | None = None
+        self._refresh_stopped = threading.Event()
+        self._closing = False
+        self._close_deadline = 0.0
+        self._lock = InstanceLock()
+        self._owns_reader = False
+        self.update_check = None
+        self._session_close_failed = False
+        self._wait_started = time.monotonic()
 
         self._init_ui()
         self._connect_signals()
-        self._init_pkcs11()
         self._start_stdin_listener()
         self._setup_token_refresh()
+        self._init_pkcs11()
 
     # ── UI construction ─────────────────────────────────────────────────
 
@@ -217,38 +229,58 @@ class SignBridgeWindow(QMainWindow):
         self._signals.signing_error.connect(self._on_signing_error)
         self._signals.log_message.connect(self._append_log)
         self._signals.tokens_refreshed.connect(self._on_tokens_refreshed)
+        self._signals.disconnected.connect(self._on_disconnect)
+        self._signals.refresh_error.connect(self._on_refresh_error)
 
     # ── PKCS#11 init ────────────────────────────────────────────────────
 
     def _init_pkcs11(self) -> None:
+        if self._refresh_stopped.is_set():
+            return
+        self._refresh_btn.setEnabled(False)
         try:
-            self._pkcs11.load()
-            self._log("PKCS#11 library loaded")
-            self._refresh_tokens()
-        except FileNotFoundError as exc:
-            self._log(f"[WARN] {exc}")
-            self._status_label.setText("⚠ PKCS#11 library not found — HSM middleware may not be installed")
-            self._status_label.setStyleSheet("color: #dc2626; font-size: 12px; padding: 4px;")
-        except Exception as exc:
-            self._log(f"[ERROR] PKCS#11 init failed: {exc}")
+            self._owns_reader = self._lock.acquire()
+        except OSError as exc:
+            logger.error("Cannot acquire reader lock: %s", exc)
+        if not self._owns_reader:
+            self._status_label.setText("Waiting for the other SignBridge window to close…")
+            if self._current_request and time.monotonic() - self._wait_started >= 30:
+                self._finish_pending("INTERNAL_ERROR", "Another SignBridge instance is busy")
+            else:
+                QTimer.singleShot(300, self._init_pkcs11)
+            return
+        logger.info("Reader lock acquired")
+        if self._current_request:
+            self._status_label.setText("Detecting tokens…")
+        self._refresh_btn.setEnabled(True)
+        self._refresh_timer.start(5000)
+        self._refresh_tokens()
+        self.update_check = start_check()
 
     def _setup_token_refresh(self) -> None:
         """Refresh token list every 5 seconds (enumeration runs off-thread)."""
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self._refresh_tokens)
-        self._refresh_timer.start(5000)
+
+    def _stop_refresh(self) -> None:
+        self._refresh_stopped.set()
+        self._refresh_timer.stop()
+        self._refresh_btn.setEnabled(False)
+        self._token_combo.setEnabled(False)
+        self._pin_input.setEnabled(False)
+        self._sign_btn.setEnabled(False)
+
+    def _refresh_busy(self) -> bool:
+        return bool(self._refresh_worker and self._refresh_worker.is_alive()) or self._pkcs11.probe_active
 
     def _refresh_tokens(self) -> None:
         """Kick off a background token enumeration (non-blocking)."""
-        if not self._pkcs11.is_loaded:
+        if not self._owns_reader or self._refresh_stopped.is_set() or self._refresh_busy():
             return
-        if self._token_refresh_in_progress:
-            return  # previous refresh still running — skip this tick
-        self._token_refresh_in_progress = True
-        t = threading.Thread(
+        self._refresh_worker = threading.Thread(
             target=self._token_refresh_worker, daemon=True, name="token-refresh"
         )
-        t.start()
+        self._refresh_worker.start()
 
     def _token_refresh_worker(self) -> None:
         """Background thread: enumerate PKCS#11 slots vendor-by-vendor.
@@ -260,22 +292,34 @@ class SignBridgeWindow(QMainWindow):
         """
         try:
 
-            def _emit(all_slots: list) -> None:
-                signing = [s for s in all_slots if self._is_signing_slot(s)]
-                self._signals.tokens_refreshed.emit(signing)
+            if not self._pkcs11.is_loaded:
+                self._pkcs11.load()
+
+            def _emit(all_slots: list[TokenSlot]) -> None:
+                if not self._refresh_stopped.is_set():
+                    self._signals.tokens_refreshed.emit(
+                        [s for s in all_slots if self._is_signing_slot(s)]
+                    )
 
             self._pkcs11.iter_token_slots(
                 on_update=_emit,
-                should_pause=lambda: self._signing_in_progress,
+                should_pause=self._refresh_stopped.is_set,
             )
+            if self._pkcs11.probe_active:
+                self._signals.refresh_error.emit("Token reader is not responding. Please retry later.")
         except Exception as exc:
-            logger.debug("Token refresh error: %s", exc)
-        finally:
-            self._token_refresh_in_progress = False
+            logger.warning("Token refresh error: %s", exc)
+            self._signals.refresh_error.emit(str(exc))
 
-    def _on_tokens_refreshed(self, signing_slots: list) -> None:
+    def _on_refresh_error(self, message: str) -> None:
+        if not self._refresh_stopped.is_set():
+            self._status_label.setText(message)
+            self._log(f"[WARN] {message}")
+
+    def _on_tokens_refreshed(self, signing_slots: list[TokenSlot]) -> None:
         """Main-thread handler: update the combo box with freshly enumerated slots."""
-        self._slots = signing_slots
+        if self._refresh_stopped.is_set():
+            return  # queued before Sign/Close
 
         # Remember the currently selected token by a stable key
         # (slot objects change identity across enumerations).
@@ -285,11 +329,9 @@ class SignBridgeWindow(QMainWindow):
         self._token_combo.clear()
 
         restored = False
-        for idx, slot in enumerate(self._slots):
-            token = slot.get_token()
-            label = token.label.strip()
-            slot_key = (slot.slot_id, label)
-            display = f"{label} (slot {slot.slot_id})"
+        for idx, slot in enumerate(signing_slots):
+            slot_key = (slot.vendor, slot.slot_id, slot.label)
+            display = f"{slot.label} (slot {slot.slot_id})"
             self._token_combo.addItem(display, slot)
 
             if not restored and prev_key is not None and slot_key == prev_key:
@@ -299,18 +341,15 @@ class SignBridgeWindow(QMainWindow):
         self._token_combo.blockSignals(False)
         self._update_ui_state()
 
-    def _selected_token_key(self) -> tuple[int, str] | None:
-        """Return a stable (slot_id, label) key for the currently selected token."""
+    def _selected_token_key(self) -> tuple[str, int, str] | None:
+        """Never re-read the native handle to restore a UI selection."""
         slot = self._token_combo.currentData()
         if slot is None:
             return None
-        try:
-            return (slot.slot_id, slot.get_token().label.strip())
-        except Exception:
-            return None
+        return (slot.vendor, slot.slot_id, slot.label)
 
     @staticmethod
-    def _is_signing_slot(slot: Any) -> bool:
+    def _is_signing_slot(slot: TokenSlot) -> bool:
         """
         Heuristic filter: return True if the token in *slot* is likely
         a signing-capable token (non-repudiation / advanced signature).
@@ -321,10 +360,7 @@ class SignBridgeWindow(QMainWindow):
           • SafeNet eToken → True (generic device, all are signing)
           • Everything else → True (default include)
         """
-        try:
-            label = slot.get_token().label.strip().upper()
-        except Exception:
-            return False  # can't even read the token → skip
+        label = slot.label.upper()
 
         # Explicit signing indicator keywords
         if any(kw in label for kw in ("SIGNATURE", "SEMNARE", "SIGNING", "SIGN")):
@@ -352,13 +388,22 @@ class SignBridgeWindow(QMainWindow):
             if msg is None:
                 # stdin closed → extension disconnected
                 self._signals.log_message.emit("[INFO] Extension disconnected (stdin closed)")
+                self._signals.disconnected.emit()
                 break
             self._signals.message_received.emit(msg)
+
+    def _on_disconnect(self) -> None:
+        # A confirmed operation owns its callbacks even if the tab disappears.
+        if not self._signing_in_progress and not self._response_sent:
+            self.close()
 
     # ── Message handling (main thread) ──────────────────────────────────
 
     def _handle_message(self, msg: dict[str, Any]) -> None:
         """Handle a message received from the extension (runs on Qt main thread)."""
+        if self._current_request is not None or self._closing or self._response_sent:
+            logger.warning("Ignoring extra message on single-request native port")
+            return
         self._log(f"[RECV] Message received: requestId={msg.get('requestId', '?')}")
         self._flash_window()
 
@@ -374,6 +419,7 @@ class SignBridgeWindow(QMainWindow):
                 metadata=msg.get("metadata"),
             )
             write_message(error_resp)
+            self.close()
             return
 
         self._current_request = msg
@@ -395,6 +441,8 @@ class SignBridgeWindow(QMainWindow):
     # ── Sign action ─────────────────────────────────────────────────────
 
     def _on_sign_clicked(self) -> None:
+        if self._refresh_stopped.is_set():
+            return
         pin = self._pin_input.text().strip()
         if not pin:
             QMessageBox.warning(self, "PIN Required", "Please enter your HSM token PIN.")
@@ -409,7 +457,8 @@ class SignBridgeWindow(QMainWindow):
             QMessageBox.warning(self, "No Request", "No signing request pending.")
             return
 
-        self._sign_btn.setEnabled(False)
+        self._stop_refresh()
+        self._pin_input.clear()
         self._signing_in_progress = True
         self._cancel_btn.setEnabled(True)
         self._cancel_requested = False
@@ -421,7 +470,7 @@ class SignBridgeWindow(QMainWindow):
         # Run signing in background thread
         t = threading.Thread(
             target=self._sign_worker,
-            args=(self._current_request, pin, slot),
+            args=(self._current_request, pin, slot.slot),
             daemon=True,
             name="sign-worker",
         )
@@ -429,10 +478,25 @@ class SignBridgeWindow(QMainWindow):
 
     def _sign_worker(self, raw_request: dict, pin: str, slot: Any) -> None:
         """Background thread: perform the signing workflow."""
+        started = time.monotonic()
+        response = self._sign(raw_request, pin, slot)
+        logger.info("Signing worker finished in %.0f ms", (time.monotonic() - started) * 1000)
+        self._signals.signing_complete.emit(response)
+
+    def _sign(self, raw_request: dict, pin: str, slot: Any) -> dict:
         session = None
         try:
             # Parse request
             request = parse_request(raw_request)
+
+            # A tick may already have passed should_pause() before the click.
+            # No new refresh can start, and only this worker waits, never Qt.
+            if self._refresh_worker is not None:
+                self._refresh_worker.join(timeout=DEFAULT_VENDOR_ENUM_TIMEOUT_S)
+            if self._cancel_requested:
+                return self._request_error(raw_request, "CANCELLED_BY_USER", "User cancelled")
+            if self._refresh_busy():
+                return self._request_error(raw_request, "SIGN_FAILED", "Token reader is still busy")
 
             # Open HSM session
             self._signals.log_message.emit("[SIGN] Opening HSM session…")
@@ -450,8 +514,7 @@ class SignBridgeWindow(QMainWindow):
                     metadata=raw_request.get("metadata"),
                 )
                 self._send_error_callbacks_for_all(raw_request, "CERT_NOT_FOUND", msg)
-                self._signals.signing_complete.emit(error_resp)
-                return
+                return error_resp
             self._signals.log_message.emit(f"[SIGN] Certificate found: {cert_info.subject_cn}")
 
             # Find private key
@@ -465,8 +528,7 @@ class SignBridgeWindow(QMainWindow):
                     metadata=raw_request.get("metadata"),
                 )
                 self._send_error_callbacks_for_all(raw_request, "CERT_NOT_FOUND", msg)
-                self._signals.signing_complete.emit(error_resp)
-                return
+                return error_resp
             self._signals.log_message.emit("[SIGN] Private key found")
 
             # Process all objects
@@ -485,7 +547,7 @@ class SignBridgeWindow(QMainWindow):
                 cancel_check=cancel_check,
             )
 
-            self._signals.signing_complete.emit(response)
+            return response
 
         except RequestValidationError as exc:
             error_resp = build_request_error(
@@ -494,7 +556,7 @@ class SignBridgeWindow(QMainWindow):
                 message=exc.message,
                 metadata=raw_request.get("metadata"),
             )
-            self._signals.signing_complete.emit(error_resp)
+            return error_resp
         except Exception as exc:
             # Map specific PKCS#11 exceptions to proper Standard error codes
             code = "INTERNAL_ERROR"
@@ -531,14 +593,18 @@ class SignBridgeWindow(QMainWindow):
                 metadata=raw_request.get("metadata"),
             )
             self._send_error_callbacks_for_all(raw_request, code, msg)
-            self._signals.signing_complete.emit(error_resp)
+            return error_resp
         finally:
             if session is not None:
+                started = time.monotonic()
+                logger.debug("Closing HSM session")
                 try:
                     session.close()
+                    logger.info("HSM session closed in %.0f ms", (time.monotonic() - started) * 1000)
                     self._signals.log_message.emit("[SIGN] HSM session closed")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._session_close_failed = True
+                    logger.warning("Failed to close HSM session: %s", exc)
 
     # ── Progress / completion handlers (main thread) ────────────────────
 
@@ -585,7 +651,7 @@ class SignBridgeWindow(QMainWindow):
         self._update_ui_state()
 
         # Auto-close after delay
-        delay = 2000 if status == "ok" else 4000
+        delay = 0 if self._closing else (2000 if status == "ok" else 4000)
         QTimer.singleShot(delay, self.close)
 
     def _on_signing_error(self, error_msg: str) -> None:
@@ -610,7 +676,7 @@ class SignBridgeWindow(QMainWindow):
     def _update_ui_state(self) -> None:
         has_token = self._token_combo.count() > 0
         has_request = self._current_request is not None
-        self._sign_btn.setEnabled(has_token and has_request and not self._signing_in_progress)
+        self._sign_btn.setEnabled(has_token and has_request and not self._refresh_stopped.is_set())
 
     def _log(self, text: str) -> None:
         """Append a line to the activity log (must be called from main thread)."""
@@ -663,22 +729,51 @@ class SignBridgeWindow(QMainWindow):
         except Exception as exc:
             logger.warning("Could not send error callbacks: %s", exc)
 
-    def closeEvent(self, event) -> None:
-        """Handle window close with a pending request (v1.0.3).
+    def _request_error(self, raw_request: dict, code: str, message: str) -> dict:
+        self._send_error_callbacks_for_all(raw_request, code, message)
+        return build_request_error(raw_request.get("requestId"), code, message, raw_request.get("metadata"))
 
-        Sends CANCELLED_BY_USER error callbacks for all objects so the
-        caller's backend is notified even though the host is shutting down.
-        """
+    def _finish_pending(self, code: str, message: str) -> None:
+        """Deliver failures on the callback channel; the browser already ACKed."""
+        self._stop_refresh()
+        self._signing_in_progress = True
+        request = self._current_request
+        assert request is not None
+
+        def notify() -> None:
+            self._signals.signing_complete.emit(self._request_error(request, code, message))
+
+        threading.Thread(target=notify, daemon=True, name="error-callback").start()
+
+    def closeEvent(self, event) -> None:
+        if not self._closing:
+            self._closing = True
+            self._stop_refresh()
+            self._close_deadline = time.monotonic() + DEFAULT_VENDOR_ENUM_TIMEOUT_S
+        if self._signing_in_progress:
+            # The worker must release its session and deliver exactly one result.
+            self._on_cancel_clicked()
+            event.ignore()
+            return
         if self._current_request is not None and not self._response_sent:
-            self._log("[USER] Window closed with pending request — sending CANCELLED_BY_USER callbacks")
-            self._cancel_requested = True
-            self._response_sent = True
-            self._send_error_callbacks_for_all(
-                self._current_request,
-                "CANCELLED_BY_USER",
-                "User closed the signing application",
-            )
+            self._finish_pending("CANCELLED_BY_USER", "User closed the signing application")
+            event.ignore()
+            return
+        if self._refresh_busy():
+            if time.monotonic() < self._close_deadline:
+                self._status_label.setText("Waiting for the token reader to finish…")
+                QTimer.singleShot(100, self.close)
+                event.ignore()
+                return
+            logger.error("Unresponsive reader at shutdown after grace period")
+        logger.info("Closing host; reader lock held=%s", self._owns_reader)
         super().closeEvent(event)
+
+    def handoff_update(self) -> None:
+        if (self._closing and self._owns_reader and self.update_check
+                and not self._signing_in_progress and not self._session_close_failed
+                and not self._refresh_busy()):
+            self.update_check.handoff()
 
     def _flash_window(self) -> None:
         """Flash the window and bring it to front."""
@@ -694,6 +789,8 @@ class SignBridgeWindow(QMainWindow):
 
         def flash() -> None:
             nonlocal flash_count
+            if self._closing:
+                return
             if flash_count < 6:
                 if flash_count % 2 == 0:
                     self.setWindowTitle("★ SIGNING REQUEST RECEIVED ★")
@@ -724,6 +821,8 @@ def run_gui() -> None:
     window.show()
 
     code = app.exec()
+    if code == 0:
+        window.handoff_update()
     # Hard-exit: the stdin native-messaging thread is typically blocked inside
     # BufferedReader.read while Chrome still holds the pipe. Normal Py_Finalize
     # then hits "_enter_buffered_busy" → fatal abort → macOS crash dialog after

@@ -6,7 +6,7 @@ REM Environment overrides:
 REM   SIGNBRIDGE_SIGNING=0                    Disable signing
 REM   SIGNBRIDGE_SIGNTOOL=<path or command>   Default: signtool
 REM   SIGNBRIDGE_CODESIGN_DLIB=<path>         Default: C:\tools\artifact-signing\packages\Microsoft.ArtifactSigning.Client\bin\x64\Azure.CodeSigning.Dlib.dll
-REM   SIGNBRIDGE_CODESIGN_METADATA=<path>     Default: C:\tools\artifact-signing\metadata.json
+REM   SIGNBRIDGE_CODESIGN_METADATA=<path>     Default: ase-signing.json next to this script
 REM   SIGNBRIDGE_TIMESTAMP_URL=<url>          Default: http://timestamp.acs.microsoft.com
 
 if "%~1"=="" (
@@ -27,7 +27,7 @@ if not exist "%TARGET_FILE%" (
 
 if not defined SIGNBRIDGE_SIGNTOOL set "SIGNBRIDGE_SIGNTOOL=signtool"
 if not defined SIGNBRIDGE_CODESIGN_DLIB set "SIGNBRIDGE_CODESIGN_DLIB=C:\tools\artifact-signing\packages\Microsoft.ArtifactSigning.Client\bin\x64\Azure.CodeSigning.Dlib.dll"
-if not defined SIGNBRIDGE_CODESIGN_METADATA set "SIGNBRIDGE_CODESIGN_METADATA=C:\tools\artifact-signing\metadata.json"
+if not defined SIGNBRIDGE_CODESIGN_METADATA set "SIGNBRIDGE_CODESIGN_METADATA=%~dp0ase-signing.json"
 if not defined SIGNBRIDGE_TIMESTAMP_URL set "SIGNBRIDGE_TIMESTAMP_URL=http://timestamp.acs.microsoft.com"
 
 if not exist "%SIGNBRIDGE_CODESIGN_DLIB%" (

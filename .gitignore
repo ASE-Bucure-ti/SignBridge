@@ -37,6 +37,8 @@ env/
 build/
 dist/
 *.spec.bak
+deploy/packages/_repo/
+host/signbridge-update.json
 
 # ─── Node.js ───────────────────────────────────────────────────────
 node_modules/

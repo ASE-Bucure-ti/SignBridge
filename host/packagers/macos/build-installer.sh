@@ -38,7 +38,7 @@ cd "$HOST_DIR"
 
 # ─── Configuration ──────────────────────────────────────────────────────
 APP_NAME="SignBridge"
-APP_VERSION="1.0.0"
+APP_VERSION="$(./venv/bin/python3 -c 'from signbridge.config import APP_VERSION; print(APP_VERSION)')"
 BUNDLE_ID="com.ase.signbridge"
 HOST_NAME="com.ase.signer"
 CHROME_EXT_ID="hjfiglgfjnfceahiccedeimkgabclkpc"
@@ -78,6 +78,10 @@ echo "[1/5] PyInstaller build found."
 # ─── Code-sign the app bundle (if signing) ──────────────────────────────
 if [ "$SIGN_MODE" == "signed" ]; then
     echo "[2/5] Code-signing binaries with Developer ID..."
+    cmp release.pub "$DIST_DIR/_internal/release.pub" || {
+        echo "ERROR: Rebuild with the approved update public key."
+        exit 1
+    }
 
     : "${DEVELOPER_ID_APP:?Set DEVELOPER_ID_APP to your 'Developer ID Application: ...' identity}"
     : "${DEVELOPER_ID_INST:?Set DEVELOPER_ID_INST to your 'Developer ID Installer: ...' identity}"
@@ -177,7 +181,7 @@ if [ "$SIGN_MODE" == "signed" ]; then
     fi
 
     xcrun stapler staple "$FINAL_PKG"
-    spctl --assess --type install -v "$FINAL_PKG" || true
+    spctl --assess --type install -v "$FINAL_PKG"
 
     echo "  Notarization complete and stapled."
 else

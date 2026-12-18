@@ -1,0 +1,5 @@
+{
+  "Endpoint": "https://plc.codesigning.azure.net/",
+  "CodeSigningAccountName": "ase-trust",
+  "CertificateProfileName": "ase-bucuresti-public"
+}

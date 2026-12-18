@@ -85,7 +85,7 @@ echo.
 if exist "dist\SignBridge\SignBridge.exe" (
     echo [6/6] Signing native host executable...
     call "%SIGN_HELPER%" "%~dp0dist\SignBridge\SignBridge.exe"
-    if %ERRORLEVEL% neq 0 (
+    if errorlevel 1 (
         echo ========================================
         echo  SIGNING FAILED
         echo ========================================

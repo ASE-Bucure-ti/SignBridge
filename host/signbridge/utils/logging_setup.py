@@ -30,7 +30,8 @@ def setup_logging(level: int = logging.DEBUG) -> logging.Logger:
     logger.setLevel(level)
 
     fmt = logging.Formatter(
-        "[%(asctime)s] %(levelname)-8s %(name)s.%(funcName)s:%(lineno)d — %(message)s",
+        "[%(asctime)s.%(msecs)03d] pid=%(process)d %(threadName)s "
+        "%(levelname)-8s %(name)s.%(funcName)s:%(lineno)d — %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 

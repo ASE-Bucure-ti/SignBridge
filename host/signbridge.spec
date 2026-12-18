@@ -17,6 +17,16 @@ import os
 # ─── Platform-specific PKCS#11 library ──────────────────────────────────────
 system = platform.system()
 pkcs11_binaries = []
+update_data = []
+if system in ("Windows", "Darwin"):
+    # The private release key must never enter the build environment.
+    if os.path.isfile("release.pub"):
+        with open("release.pub", encoding="ascii") as key:
+            if len(bytes.fromhex(key.read().strip())) != 32:
+                raise ValueError("Invalid Ed25519 release.pub")
+        update_data = [("release.pub", ".")]
+    elif os.environ.get("SIGNBRIDGE_SIGNING") != "0":
+        raise RuntimeError("Provision release.pub first, or set SIGNBRIDGE_SIGNING=0 for an unsigned development build")
 
 if system == "Windows":
     for dll in ("eTPKCS11.dll", "idplug-pkcs11.dll"):
@@ -44,7 +54,7 @@ a = Analysis(
     ["signbridge/__main__.py"],
     pathex=["."],
     binaries=pkcs11_binaries,
-    datas=[("logo.png", "."), ("logo.ico", ".")],
+    datas=[("logo.png", "."), ("logo.ico", ".")] + update_data,
     hiddenimports=[
         # PyQt6
         "PyQt6.QtCore",

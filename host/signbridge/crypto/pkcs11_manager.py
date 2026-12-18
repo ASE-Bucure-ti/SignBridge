@@ -8,6 +8,8 @@ available tokens across all of them, and opening authenticated sessions.
 from __future__ import annotations
 
 import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -23,6 +25,16 @@ logger = get_logger("crypto.pkcs11_manager")
 # a vendor probes a reader owned by another middleware. Bound each probe so
 # the UI can show results from fast libraries first.
 DEFAULT_VENDOR_ENUM_TIMEOUT_S = 12.0
+
+
+@dataclass(frozen=True)
+class TokenSlot:
+    """Only the signing worker needs the native handle; UI uses the snapshot."""
+
+    vendor: str
+    slot_id: int
+    label: str
+    slot: pkcs11.Slot
 
 
 class PKCS11Manager:
@@ -52,6 +64,7 @@ class PKCS11Manager:
         # Vendors whose native enumerate hung past the timeout — skip re-entry
         # for the rest of this process (PKCS#11 is not cancelable mid-call).
         self._hung_vendors: set[str] = set()
+        self._probe_thread: threading.Thread | None = None
 
     # ── Loading ─────────────────────────────────────────────────────────
 
@@ -118,13 +131,18 @@ class PKCS11Manager:
 
     # ── Token enumeration ───────────────────────────────────────────────
 
+    @property
+    def probe_active(self) -> bool:
+        worker = self._probe_thread
+        return worker is not None and worker.is_alive()
+
     def enumerate_library_slots(
         self,
         vendor_name: str,
         lib: pkcs11.lib,  # type: ignore[type-arg]
         *,
         timeout_s: float = DEFAULT_VENDOR_ENUM_TIMEOUT_S,
-    ) -> list[pkcs11.Slot]:
+    ) -> list[TokenSlot]:
         """
         Enumerate token-present slots for a single vendor library.
 
@@ -132,6 +150,8 @@ class PKCS11Manager:
         wait after *timeout_s*.  A timed-out vendor is skipped for subsequent
         calls in this process (native PKCS#11 cannot be canceled).
         """
+        if self.probe_active:
+            return []
         if vendor_name in self._hung_vendors:
             logger.debug("[%s] Skipping enumerate (previous call timed out)", vendor_name)
             return []
@@ -139,26 +159,21 @@ class PKCS11Manager:
         result: dict[str, object] = {"slots": None, "error": None}
 
         def _probe() -> None:
+            started = time.monotonic()
             try:
+                logger.debug("[%s] get_slots start", vendor_name)
                 raw_slots = lib.get_slots(token_present=True)
                 logger.info(
                     "[%s] Found %d slot(s) with tokens",
                     vendor_name,
                     len(raw_slots),
                 )
-                usable: list[pkcs11.Slot] = []
+                usable: list[TokenSlot] = []
                 for slot in raw_slots:
                     try:
+                        logger.debug("[%s] get_token start", vendor_name)
                         token = slot.get_token()
-                        logger.debug(
-                            "  [%s] Slot %s: label=%r, manufacturer=%r, model=%r",
-                            vendor_name,
-                            slot.slot_id,
-                            token.label,
-                            token.manufacturer_id,
-                            token.model,
-                        )
-                        usable.append(slot)
+                        usable.append(TokenSlot(vendor_name, slot.slot_id, token.label.strip(), slot))
                     except Exception as exc:
                         logger.warning(
                             "  [%s] Slot %s: skipped (cannot read token: %s)",
@@ -169,10 +184,14 @@ class PKCS11Manager:
                 result["slots"] = usable
             except Exception as exc:
                 result["error"] = exc
+            finally:
+                logger.info("[%s] Probe returned after %.0f ms", vendor_name,
+                            (time.monotonic() - started) * 1000)
 
         worker = threading.Thread(
             target=_probe, daemon=True, name=f"pkcs11-enum-{vendor_name}"
         )
+        self._probe_thread = worker
         worker.start()
         worker.join(timeout=timeout_s)
 
@@ -200,7 +219,7 @@ class PKCS11Manager:
         self,
         *,
         timeout_s: float = DEFAULT_VENDOR_ENUM_TIMEOUT_S,
-        on_update: Callable[[list[pkcs11.Slot]], None] | None = None,
+        on_update: Callable[[list[TokenSlot]], None] | None = None,
         should_pause: Callable[[], bool] | None = None,
     ) -> list[pkcs11.Slot]:
         """
@@ -215,9 +234,13 @@ class PKCS11Manager:
         vendors are deferred so we do not fight an active token session.
         """
         self._ensure_loaded()
-        all_slots: list[pkcs11.Slot] = []
+        all_slots: list[TokenSlot] = []
 
         for vendor_name, lib, _lib_path in self._libs:
+            # join(timeout) limits the wait, not the native operation. Don't
+            # start a different vendor while a timed-out probe owns the reader.
+            if self.probe_active:
+                break
             if should_pause is not None and should_pause():
                 logger.info(
                     "Deferring remaining PKCS#11 probes (session busy); "
@@ -234,7 +257,7 @@ class PKCS11Manager:
                 on_update(list(all_slots))
 
         logger.info("Total token slots across all libraries: %d", len(all_slots))
-        return all_slots
+        return [entry.slot for entry in all_slots]
 
     def get_token_slots(self) -> list[pkcs11.Slot]:
         """

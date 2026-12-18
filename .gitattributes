@@ -1,0 +1,4 @@
+host/**/*.sh text eol=lf
+host/packagers/*/scripts/* text eol=lf
+deploy/packages/**/*.sh text eol=lf
+host/release.pub text eol=lf

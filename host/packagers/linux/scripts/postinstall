@@ -1,9 +1,10 @@
 #!/bin/bash
 # ════════════════════════════════════════════════════════════════════════
-#  SignBridge — Linux post-install script
+#  SignBridge — Linux post-install / post-upgrade script
 #
-#  Runs after package installation. Registers the native messaging
-#  host for all supported browsers for every real (non-system) user.
+#  Runs after package installation or upgrade (and RPM %posttrans).
+#  Registers the native messaging host for all supported browsers
+#  for every real (non-system) user.
 # ════════════════════════════════════════════════════════════════════════
 
 set -euo pipefail
@@ -12,6 +13,11 @@ HOST_NAME="com.ase.signer"
 CHROME_EXT_ID="hjfiglgfjnfceahiccedeimkgabclkpc"
 FIREFOX_EXT_ID="signbridge@ase.ro"
 EXE_PATH="/opt/signbridge/SignBridge"
+
+# If invoked from %posttrans when the binary is not present, exit cleanly
+if [ ! -e "$EXE_PATH" ]; then
+    exit 0
+fi
 
 echo "SignBridge: registering native messaging host..."
 
@@ -45,25 +51,19 @@ firefox_manifest() {
 MANIFEST
 }
 
-# ─── Write manifest for a browser ──────────────────────────────────────
+# ─── Write manifest for a browser atomically ───────────────────────────
 write_manifest() {
     local browser_name="$1"
     local manifest_dir="$2"
     local manifest_content="$3"
-    local user_name="$4"
     local manifest_file="${manifest_dir}/${HOST_NAME}.json"
-
-    mkdir -p "$manifest_dir"
-    echo "$manifest_content" > "$manifest_file"
-    chmod 644 "$manifest_file"
-
-    # Fix ownership if running as root
-    if [ "$(id -u)" -eq 0 ] && [ -n "$user_name" ]; then
-        chown "$user_name:$user_name" "$manifest_file"
-        chown "$user_name:$user_name" "$manifest_dir" 2>/dev/null || true
-    fi
-
-    echo "  ✓ ${browser_name}: ${manifest_file}"
+    local tmp_file
+    mkdir -p -- "$manifest_dir"
+    tmp_file=$(mktemp "${manifest_dir}/.${HOST_NAME}.XXXXXX")
+    printf '%s\n' "$manifest_content" > "$tmp_file"
+    chmod 644 "$tmp_file"
+    mv -Tf -- "$tmp_file" "$manifest_file"
+    echo "  [OK] ${browser_name}: ${manifest_file}"
 }
 
 # ─── Register for a single user ────────────────────────────────────────
@@ -81,40 +81,44 @@ register_for_user() {
     # Chrome
     write_manifest "Chrome" \
         "${user_home}/.config/google-chrome/NativeMessagingHosts" \
-        "$CHROME_JSON" "$user_name"
+        "$CHROME_JSON"
 
     # Chromium
     write_manifest "Chromium" \
         "${user_home}/.config/chromium/NativeMessagingHosts" \
-        "$CHROME_JSON" "$user_name"
+        "$CHROME_JSON"
 
     # Edge
     write_manifest "Edge" \
         "${user_home}/.config/microsoft-edge/NativeMessagingHosts" \
-        "$CHROME_JSON" "$user_name"
+        "$CHROME_JSON"
 
     # Brave
     write_manifest "Brave" \
         "${user_home}/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
-        "$CHROME_JSON" "$user_name"
+        "$CHROME_JSON"
 
     # Firefox
     write_manifest "Firefox" \
         "${user_home}/.mozilla/native-messaging-hosts" \
-        "$FIREFOX_JSON" "$user_name"
+        "$FIREFOX_JSON"
 }
 
 # ─── Iterate over all real users ────────────────────────────────────────
-# Register for all users with a login shell and home in /home/
-while IFS=: read -r username _ uid _ _ home shell; do
+# Do not create, overwrite or chown files in a user's home as root.
+export HOST_NAME CHROME_EXT_ID FIREFOX_EXT_ID EXE_PATH
+export -f chrome_manifest firefox_manifest write_manifest register_for_user
+while IFS=: read -r username _ uid gid _ home shell; do
     # Skip system users (UID < 1000) and users with nologin/false shells
-    if [ "$uid" -ge 1000 ] && [ -d "$home" ] && \
+    if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && [ -d "$home" ] && \
        [[ "$shell" != */nologin ]] && [[ "$shell" != */false ]]; then
-        register_for_user "$home" "$username"
+        /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+            /bin/bash -ec 'register_for_user "$1" "$2"' -- "$home" "$username" ||
+            echo "SignBridge: registration unavailable for $username" >&2
     fi
 done < /etc/passwd
 
-# Also handle root if someone installs while logged in as root
+# Also handle root if someone runs a browser or installs while logged in as root
 if [ "$(id -u)" -eq 0 ] && [ -d "/root" ]; then
     register_for_user "/root" "root"
 fi

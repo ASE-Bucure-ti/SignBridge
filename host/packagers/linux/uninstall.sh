@@ -78,15 +78,19 @@ remove_for_user() {
         local manifest="${dir}/${HOST_NAME}.json"
         if [ -f "$manifest" ]; then
             rm -f "$manifest"
-            echo "  ✓ Removed: $manifest"
+            echo "  [OK] Removed: $manifest"
         fi
     done
 }
 
-while IFS=: read -r username _ uid _ _ home shell; do
-    if [ "$uid" -ge 1000 ] && [ -d "$home" ] && \
+export HOST_NAME
+export -f remove_for_user
+while IFS=: read -r username _ uid gid _ home shell; do
+    if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && [ -d "$home" ] && \
        [[ "$shell" != */nologin ]] && [[ "$shell" != */false ]]; then
-        remove_for_user "$home"
+        /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+            /bin/bash -ec 'remove_for_user "$1"' -- "$home" ||
+            echo "SignBridge: could not remove registrations for $username" >&2
     fi
 done < /etc/passwd
 
@@ -99,7 +103,7 @@ fi
 echo "Removing application..."
 if [ -d "$INSTALL_DIR" ]; then
     rm -rf "$INSTALL_DIR"
-    echo "  ✓ Removed: $INSTALL_DIR"
+    echo "  [OK] Removed: $INSTALL_DIR"
 fi
 
 echo

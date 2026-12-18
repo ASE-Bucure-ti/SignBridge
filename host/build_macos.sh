@@ -132,7 +132,8 @@ rm -rf dist build
 # ── Build ───────────────────────────────────────────────────────────────
 echo "[7/7] Building with PyInstaller..."
 echo
-pyinstaller --clean signbridge.spec
+# This step is ad-hoc only. The Developer ID packaging step checks release.pub.
+SIGNBRIDGE_SIGNING=0 pyinstaller --clean signbridge.spec
 
 BIN="dist/SignBridge/SignBridge"
 if [ -f "$BIN" ]; then
