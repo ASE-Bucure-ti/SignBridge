@@ -9,61 +9,69 @@ Linux este în `deploy/packages/`, în proiectul intern de distribuție.
 ## 1. Identitatea pentru actualizări (o singură dată)
 
 GitHub găzduiește fișierele, dar accesul la repository nu autorizează instalarea.
-Pentru ASE folosiți două chei Ed25519 **independente**, fiecare generată pe
+Pentru ASE folosiți două identități FIDO2 Ed25519-SK **independente**, fiecare generată pe
 propriul YubiKey. O singură semnătură validă de la oricare dintre cele două
 este suficientă. Nu este o schemă cu aprobare dublă; păstrați rezerva separat,
 offline, sub controlul instituției. Nici GitHub Actions, nici GitLab CI, nici serverul de producție nu
 primesc permisiuni de semnare. Folosiți o copie verificată a utilitarului pe
 stația de aprobare, nu cod neverificat dintr-un pull request.
 
-### YubiKey PIV (slotul de semnare 9c)
+### YubiKey FIDO2 prin OpenSSH
 
-Pe Windows, creați un mediu separat de cel folosit la împachetarea hostului:
+Pe Windows, folosiți OpenSSH cu suport `ed25519-sk` și `ssh-keygen -Y sign`.
+YubiKit identifică dispozitivul prin CCID; nu se accesează sloturile PIV.
+Clienții nu au nevoie de OpenSSH sau YubiKit. Creați o singură dată un mediu
+separat pentru operator, diferit de cel folosit la împachetarea hostului:
 
 ```powershell
 .\venv\Scripts\python.exe -m venv .\tmp\release-tools\venv
 $approval = '.\tmp\release-tools\venv\Scripts\python.exe'
 & $approval -m pip install --only-binary=:all: yubikey-manager==5.9.2 requests
 & $approval -m unittest discover -s tests -p test_release.py -v
+& $approval -m unittest discover -s tests -p test_fido_release.py -v
 ```
 
-Provizionarea este o operație separată, interactivă, în custodia ASE. Verificați
-dispozitivul, suportul Ed25519 PIV și faptul că **atât cheia cât și certificatul**
-din 9c lipsesc. Nu resetați aplicația și nu înlocuiți o cheie existentă. Folosiți
-PIN, PUK și cheie de administrare PIV diferite de valorile implicite. Impuneți
-politicile PIN `ALWAYS` și touch `ALWAYS` la crearea sau importul cheii.
-
-Într-o consolă locală privată, cu **un singur YubiKey** conectat, rulați prima
-comandă și așteptați confirmarea reușitei. Înlocuiți dispozitivul cu rezerva,
-apoi rulați a doua comandă. Cheia de pe primul dispozitiv nu se exportă.
+Într-o consolă locală privată, conectați numai dispozitivul principal:
 
 ```powershell
-& $approval .\packagers\release_manifest.py --piv provision
-# Numai după schimbarea dispozitivului:
-& $approval .\packagers\release_manifest.py --piv provision --backup
+& $approval .\packagers\release_manifest.py --fido pair
 ```
 
-Verificați dispozitivul înainte de `GENERATE`. Nu îl schimbați în timpul comenzii.
-`ykman` solicită local autentificarea de administrare PIV; aceasta poate necesita
-**management key**, nu PIN-ul de utilizator. Nu încercați valori presupuse și nu
-introduceți secrete în argumente. Apoi introduceți PIN-ul PIV și atingeți tokenul
-pentru semnarea unei provocări aleatorii, distincte de orice manifest de update.
-Abia după verificare se scrie `host/release.pub`, respectiv `host/release-backup.pub`.
-Comparați valorile publice pe un canal independent înainte de commit și de build.
+1. Verificați terminația seriei înainte de `GENERATE`. Confirmați în OpenSSH
+   cu PIN-ul FIDO2 și atingere. Parola fișierului local (`passphrase`) este
+   separată de PIN. Nu introduceți secrete în argumentele comenzilor.
+2. Atingeți din nou pentru semnarea provocării aleatorii de înrolare. Așteptați
+   `Verified primary key` înainte să schimbați dispozitivul.
+3. Scoateți primul YubiKey, conectați numai rezerva, tastați `BACKUP` și repetați.
+   Nu schimbați tokenul în timpul unei operații. Marcajul local al dispozitivului
+   previne confuziile accidentale, nu constituie atestare hardware.
+4. Verificați independent `host/release.pub` și `host/release-backup.pub`
+   înainte de commit. Sunt singurele fișiere de identitate destinate distribuirii.
 
-Dacă generarea a reușit și procesul s-a întrerupt înainte de scrierea cheii publice,
-nu regenerați. Verificați proveniența cheii și folosiți `--piv init` sau
-`--piv init --backup` pe același dispozitiv. `BIND` confirmă cheia existentă și
-urmează testul de semnare. Nu folosiți `init` pentru un slot ocupat de altă aplicație.
+Identitățile sunt **nerezidente**. Salvați separat, pe un suport criptat, fișierele
+`~/.ssh/signbridge-release-primary-sk` și `~/.ssh/signbridge-release-backup-sk`,
+fiecare împreună cu propriul `.pub` local, inclusiv comentariul. Sunt necesare
+atât fișierele locale, cât și tokenul corespunzător pentru a semna. Nu le puneți în
+Git, CI, `authorized_keys` sau distribuții. Nu utilizați identitățile SSH de login.
 
-Cheia SSH/FIDO nu este implicată. Pentru Linux, subcheia OpenPGP `[S]` se
+Dacă o operație s-a întrerupt după crearea fișierelor locale, folosiți
+`--fido init` sau `--fido init --backup` pe același dispozitiv pentru a relua doar
+verificarea. Pentru o rezervă încă negenerată, după înrolarea primului token,
+folosiți `--fido provision --backup`. Nu suprascrieți fișierele existente.
+
+Cheile FIDO2 au aplicația `ssh:signbridge-release`. Semnăturile SSHSIG v1 folosesc
+SHA-512 și domenii diferite pentru înrolare și actualizare. Verificatorul din host
+impune o cheie locală autorizată, prezența și verificarea utilizatorului. Nu există
+fallback la semnături Ed25519 simple pentru o pereche de chei FIDO2.
+
+Pentru Linux, subcheia OpenPGP `[S]` se
 poate păstra în aplicația OpenPGP, slotul `SIG`, separat de PIV; cheia primară
 de certificare `[C]` rămâne offline. Urmați procedura din `deploy/packages/README.md`.
 Folosiți o stație Linux cu acces la card prin GnuPG/PC-SC. Un token vizibil în
 Windows nu este automat disponibil în WSL. Pe server instalați numai cheia publică.
 
-Modul `--key` cu fișiere PEM este destinat probelor izolate. Nu generați PEM-uri
-pentru cele două identități de producție. Un build fără chei (`SIGNBRIDGE_SIGNING=0`)
+Modurile `--key` și `--piv` nu se folosesc pentru identitățile FIDO2 ASE.
+Un build fără chei (`SIGNBRIDGE_SIGNING=0`)
 nu poate instala actualizări; perechile incomplete sau duplicate opresc build-ul.
 
 ### Rotație
@@ -120,18 +128,19 @@ Folosiți o versiune nouă, stabilă `X.Y.Z` pentru fiecare build publicat. Alin
 `signbridge/config.py`, `windows/signbridge-setup.iss` și `windows/build-installer.bat`.
 Nu înlocuiți în loc fișierele unui release publicat. După ce testați instalatoarele
 finale și comparați hash-urile cu cele calculate pe stațiile de build, generați
-manifestul pe stația de aprobare. Pentru PIV:
+manifestul pe stația de aprobare. Pentru FIDO2:
 
 ```powershell
 $approval = '.\tmp\release-tools\venv\Scripts\python.exe'
-& $approval .\packagers\release_manifest.py --piv sign 1.1.0 --windows .\installers\windows\SignBridge-Setup-1.1.0.exe --macos .\installers\macos\SignBridge-1.1.0.pkg
+& $approval .\packagers\release_manifest.py --fido sign 1.1.0 --windows .\installers\windows\SignBridge-Setup-1.1.0.exe --macos .\installers\macos\SignBridge-1.1.0.pkg
 ```
 
 Utilitarul compară cheia cu perechea aprobată și afișează exact versiunea, hash-urile
-și dimensiunile ce urmează să fie semnate. După `APPROVE`, introduceți PIN-ul PIV
-în terminal și atingeți dispozitivul. O semnătură invalidă nu se salvează.
+și dimensiunile ce urmează să fie semnate. După `APPROVE`, confirmați în OpenSSH
+cu PIN-ul FIDO2 și atingere. Pentru rezerva păstrată separat, adăugați `--backup`
+după `sign`. O semnătură invalidă nu se salvează.
 
-Sincronizați modificările aprobate ale hostului și cheia publică în ambele
+Sincronizați modificările aprobate ale hostului și ambele chei publice în ambele
 depozite: `github` (public) și `origin` (GitLab ASE privat). Verificați separat
 diff-ul față de fiecare ramură `main`. Nu publicați istoricul privat al GitLab
 pe GitHub. Comparați arborele `host/` pentru cele două commituri de release.
@@ -149,7 +158,7 @@ nu există downgrade automat. Păstrați un installer cunoscut bun pentru IT.
 ## 4. Pilot și comportament
 
 Într-o mașină virtuală instalați o versiune anterioară care include updater-ul
-și aceeași cheie publică. Testați separat instalarea per utilizator și cea
+și aceeași pereche de chei publice. Testați separat instalarea per utilizator și cea
 administrativă. La o cerere de semnare, hostul verifică în fundal manifestul de
 la `https://github.com/ASE-Bucure-ti/SignBridge/releases/latest/download/signbridge-update.json`.
 După o verificare reușită fără actualizare sau după predarea către installer,

@@ -13,7 +13,8 @@ Usage:
 
 import platform
 import os
-import re
+import sys
+from pathlib import Path
 
 # ─── Platform-specific PKCS#11 library ──────────────────────────────────────
 system = platform.system()
@@ -23,14 +24,10 @@ if system in ("Windows", "Darwin"):
     # The private release key must never enter the build environment.
     key_files = ("release.pub", "release-backup.pub")
     if any(os.path.isfile(name) for name in key_files):
-        seen = set()
-        for name in key_files:
-            with open(name, encoding="ascii") as key:
-                value = key.read().strip()
-            if not re.fullmatch("[0-9a-f]{64}", value) or value in seen:
-                raise ValueError("Expected two distinct Ed25519 release keys")
-            seen.add(value)
-            update_data.append((name, "."))
+        sys.path.insert(0, SPECPATH)
+        from signbridge.release_keys import read_release_pair
+        read_release_pair(*(Path(name) for name in key_files))
+        update_data = [(name, ".") for name in key_files]
     elif os.environ.get("SIGNBRIDGE_SIGNING") != "0":
         raise RuntimeError("Provision both release keys first, or use SIGNBRIDGE_SIGNING=0 for unsigned CI")
 

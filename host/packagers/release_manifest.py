@@ -17,7 +17,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 HOST = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HOST))
 
-from signbridge.updates import CONTEXT, MAX_BYTES, asset_name, read_release_key, verify_manifest
+from signbridge.release_keys import read_release_key, read_release_pair
+from signbridge.updates import CONTEXT, MAX_BYTES, asset_name, verify_manifest
 
 PUBLIC = HOST / "release.pub"
 
@@ -49,12 +50,15 @@ def main():
     identity = parser.add_mutually_exclusive_group(required=True)
     identity.add_argument("--key", type=Path, help="Encrypted PKCS8 key outside the repository")
     identity.add_argument("--piv", action="store_true", help="YubiKey Ed25519 PIV 9c")
+    identity.add_argument("--fido", action="store_true", help="Dedicated OpenSSH Ed25519-SK identity")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, description in (("init", "Bind an existing PIV key or create an offline PEM"),
-                              ("provision", "Generate on a YubiKey with an empty 9c, then verify and bind")):
+    for name, description in (("init", "Verify an existing hardware key or create an offline PEM"),
+                              ("provision", "Create and test a dedicated hardware identity")):
         command = commands.add_parser(name, help=description)
         command.add_argument("--backup", action="store_true", help="Enroll the independent recovery key")
+    commands.add_parser("pair", help="Enroll two FIDO2 devices in sequence")
     sign = commands.add_parser("sign")
+    sign.add_argument("--backup", action="store_true", help="Sign with the recovery FIDO2 identity")
     sign.add_argument("version")
     sign.add_argument("--windows", type=Path)
     sign.add_argument("--macos", type=Path)
@@ -63,18 +67,30 @@ def main():
     args = parser.parse_args()
     if (args.key and args.key.resolve().is_relative_to(HOST.parent)) or not sys.stdin.isatty():
         parser.error("Run interactively and keep the private key outside this checkout")
+    if args.command == "pair" and not args.fido:
+        parser.error("Pair requires --fido")
+    if args.fido and args.command != "sign":
+        from packagers.release_fido import enroll
+        if args.command == "pair":
+            enroll(PUBLIC)
+            if input("Remove the primary. Connect only the backup YubiKey, then type BACKUP: ") != "BACKUP":
+                parser.error("Primary complete. Resume with --fido provision --backup")
+            enroll(PUBLIC, backup=True)
+        else:
+            enroll(PUBLIC, backup=args.backup, resume=args.command == "init")
+        return
     backup = PUBLIC.with_name("release-backup.pub")
     if args.command == "provision" and not args.piv:
         parser.error("Provisioning requires --piv")
     if args.command == "sign":
+        if args.backup and not args.fido:
+            parser.error("Use --backup only to select the recovery FIDO2 handle")
         if args.output.exists():
             parser.error("Refusing to overwrite an existing manifest")
         artifacts = {system: path for system, path in
                      (("Windows", args.windows), ("Darwin", args.macos)) if path}
         payload = manifest_payload(args.version, artifacts, args.days)
-        trusted = (read_release_key(PUBLIC), read_release_key(backup))
-        if trusted[0] == trusted[1]:
-            parser.error("Primary and recovery keys must differ")
+        trusted = read_release_pair(PUBLIC, backup)
     else:
         target = backup if args.backup else PUBLIC
         if target.exists() or target.is_symlink() or (args.key and args.key.exists()):
@@ -87,7 +103,12 @@ def main():
 
     generated = None
     with ExitStack() as stack:
-        if args.piv:
+        if args.fido:
+            from packagers.release_fido import FidoSigner
+            key = FidoSigner(args.backup)
+            if key.public != trusted[int(args.backup)]:
+                parser.error("Wrong FIDO2 identity for this role")
+        elif args.piv:
             try:
                 from packagers.release_piv import generate_on_device, open_piv
             except ImportError as exc:
@@ -99,7 +120,7 @@ def main():
         else:
             key = pem_key(args)
 
-        actual = key.public_key().public_bytes_raw()
+        actual = key.public if args.fido else key.public_key().public_bytes_raw()
         if args.command != "sign":
             if actual in trusted or (generated is not None and generated != actual):
                 parser.error("Duplicate key or card changed during enrollment")

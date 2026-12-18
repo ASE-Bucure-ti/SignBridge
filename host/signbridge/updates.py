@@ -22,6 +22,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from signbridge.config import APP_VERSION, is_frozen, resource_path
+from signbridge.release_keys import RELEASE_NAMESPACE, read_release_pair, verify_sk
 from signbridge.utils.logging_setup import get_logger
 
 logger = get_logger("updates")
@@ -53,13 +54,6 @@ class Release:
     expires: int
 
 
-def read_release_key(path: Path) -> bytes:
-    encoded = path.read_text(encoding="ascii").strip()
-    if not re.fullmatch("[0-9a-f]{64}", encoded):
-        raise ValueError("Invalid Ed25519 release key")
-    return bytes.fromhex(encoded)
-
-
 def verify_manifest(raw: bytes, public_keys: tuple[bytes, ...], system: str, installed: str) -> Release | None:
     if len(raw) > 16384:
         raise ValueError("Manifest too large")
@@ -70,7 +64,10 @@ def verify_manifest(raw: bytes, public_keys: tuple[bytes, ...], system: str, ins
     # selects the key or supplies new trust material.
     for public_key in public_keys:
         try:
-            Ed25519PublicKey.from_public_bytes(public_key).verify(signature, CONTEXT + payload)
+            if len(public_key) == 32:
+                Ed25519PublicKey.from_public_bytes(public_key).verify(signature, CONTEXT + payload)
+            else:
+                verify_sk(public_key, signature, CONTEXT + payload, RELEASE_NAMESPACE)
             break
         except InvalidSignature:
             continue
@@ -267,9 +264,7 @@ def start_check() -> UpdateCheck | None:
     if not is_frozen() or system not in ("Windows", "Darwin") or os.getenv("SIGNBRIDGE_NO_UPDATE") == "1":
         return None
     try:
-        keys = tuple(read_release_key(resource_path(name)) for name in ("release.pub", "release-backup.pub"))
-        if keys[0] == keys[1]:
-            raise ValueError("Expected distinct primary and recovery keys")
+        keys = read_release_pair(resource_path("release.pub"), resource_path("release-backup.pub"))
     except (OSError, ValueError):
         logger.warning("Missing or invalid release keys; updates disabled for this build")
         return None
