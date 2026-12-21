@@ -14,7 +14,7 @@
 ; ════════════════════════════════════════════════════════════════════════════
 
 #define MyAppName      "SignBridge"
-#define MyAppVersion   "1.1.0"
+#define MyAppVersion   "1.1.1"
 #ifndef BundleDir
   #define BundleDir "..\..\dist\SignBridge"
 #endif

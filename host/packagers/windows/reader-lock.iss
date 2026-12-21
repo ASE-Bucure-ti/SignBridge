@@ -30,3 +30,27 @@ begin
   end;
   SuppressibleMsgBox('SignBridge is busy. Finish signing before updating.', mbInformation, MB_OK, IDOK);
 end;
+
+// Since 1.1.1 the reader can be free while the old image is still mapped.
+// Check the actual target, without truncating it, before copying ANY files.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExePath: String;
+  Probe: TFileStream;
+  I: Integer;
+begin
+  Result := '';
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  for I := 1 to 40 do
+  begin
+    if not FileExists(ExePath) then Exit;
+    try
+      Probe := TFileStream.Create(ExePath, fmOpenReadWrite or fmShareExclusive);
+      Probe.Free;
+      Exit;
+    except
+      Sleep(250);
+    end;
+  end;
+  Result := 'SignBridge is still running or its executable is not writable. Try updating later.';
+end;

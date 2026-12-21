@@ -19,6 +19,30 @@ from signbridge.gui import app as gui
 from signbridge.utils.instance import InstanceLock
 
 
+def probe_window(name):
+    """New browser process: real Qt, real OS lock, fake middleware."""
+    from _replay_host import SimulatedLibrary
+
+    qt = gui.QApplication([])
+    manager = gui.PKCS11Manager()
+    manager.load = lambda: manager._libs.append(("test", SimulatedLibrary(1, True), ""))
+    lock = InstanceLock(name, track_owner=True)
+    with patch.object(gui, "InstanceLock", return_value=lock), \
+            patch.object(gui, "PKCS11Manager", return_value=manager), \
+            patch.object(gui.SignBridgeWindow, "_start_stdin_listener"):
+        window = gui.SignBridgeWindow()
+        if not window._owns_reader:
+            assert not manager.is_loaded
+            print("busy", lock.owner_pid())
+        else:
+            deadline = time.monotonic() + 3
+            while not window._token_combo.count() and time.monotonic() < deadline:
+                QTest.qWait(10)
+            print("tokens", window._token_combo.count())
+        window.close()
+        qt.processEvents()
+
+
 class ReaderTests(unittest.TestCase):
     def test_cross_process_exclusion_and_exit(self):
         name = "SignBridge.Test." + uuid.uuid4().hex
@@ -70,7 +94,10 @@ class WindowTests(unittest.TestCase):
         self.manager.load = lambda: self.manager._libs.append(("test", library, ""))
         self.callback = self.mock("send_error_callback")
         self.mock("PKCS11Manager", return_value=self.manager)
-        self.mock("InstanceLock").return_value.acquire.return_value = True
+        self.lock = InstanceLock("SignBridge.Test." + uuid.uuid4().hex, track_owner=True)
+        self.addCleanup(self.lock.close)
+        self.mock("InstanceLock", return_value=self.lock)
+        self.update = self.mock("start_check").return_value
         self.mock("find_certificate_by_id", return_value=SimpleNamespace(subject_cn="fake"))
         self.mock("find_private_key", return_value=object())
         self.mock("process_request", return_value={"status": "ok"})
@@ -151,8 +178,10 @@ class WindowTests(unittest.TestCase):
         w._sign_btn.click()
         w.close()
         self.assertTrue(w.isVisible())
+        self.assertTrue(w._owns_reader)
         self.release.set()
         self.wait_for(lambda: not w.isVisible())
+        self.assertFalse(w._owns_reader)
         self.assertNotIn("open", self.timeline)
         self.callback.assert_called_once()
         self.assertEqual(self.callback.call_args.kwargs["error_code"], "CANCELLED_BY_USER")
@@ -162,3 +191,65 @@ class WindowTests(unittest.TestCase):
         self.wait_for(lambda: not self.win.isVisible())
         self.callback.assert_called_once()
         self.assertNotIn("open", self.timeline)
+        self.assertFalse(self.win._owns_reader)
+
+    def second_window(self):
+        code = ("import sys; sys.path.insert(0, 'tests'); "
+                "from test_reader import probe_window; probe_window(sys.argv[1])")
+        return subprocess.check_output(
+            [sys.executable, "-B", "-c", code, self.lock.name], text=True, timeout=12,
+        ).strip()
+
+    def test_next_process_reads_token_while_first_host_lingers(self):
+        closing = threading.Event()
+
+        def close_session():
+            closing.set()
+            self.release.wait(15)
+            self.timeline.append("closed")
+
+        self.manager.open_session = Mock(return_value=SimpleNamespace(close=close_session))
+        self.win._pin_input.setText("simulated")
+        self.win._sign_btn.click()
+        self.wait_for(closing.is_set)
+        try:
+            self.assertEqual(self.second_window(), f"busy {os.getpid()}")
+        finally:
+            self.release.set()
+        self.wait_for(lambda: "done" in self.timeline)
+        self.assertLess(self.timeline.index("closed"), self.timeline.index("done"))
+        self.assertFalse(self.win._owns_reader)
+        self.assertIsNone(self.lock.owner_pid())
+        self.win.close()
+        self.assertFalse(self.win.isVisible())
+        # This process deliberately stays alive past closeEvent and before handoff.
+        self.assertEqual(self.second_window(), "tokens 1")
+        self.win.handoff_update()
+        self.win.handoff_update()
+        self.update.handoff.assert_called_once()
+        self.callback.assert_not_called()
+
+    def test_failed_session_close_retains_lock_and_skips_update(self):
+        session = SimpleNamespace(close=Mock(side_effect=OSError("failed")))
+        self.manager.open_session = Mock(return_value=session)
+        self.win._pin_input.setText("simulated")
+        self.win._sign_btn.click()
+        self.wait_for(lambda: "done" in self.timeline)
+        self.win.close()
+        self.assertTrue(self.win._session_close_failed)
+        self.assertTrue(self.win._owns_reader)
+        self.win.handoff_update()
+        self.update.handoff.assert_not_called()
+
+    def test_expired_close_grace_never_releases_live_probe(self):
+        self.block = True
+        self.win._refresh_timer.start(40)
+        self.wait_for(self.probing.is_set)
+        with patch.object(gui, "DEFAULT_VENDOR_ENUM_TIMEOUT_S", 0):
+            self.win.close()
+            self.wait_for(lambda: not self.win.isVisible())
+        self.assertTrue(self.win._owns_reader)
+        self.win.handoff_update()
+        self.update.handoff.assert_not_called()
+        self.release.set()
+        self.wait_for(lambda: not self.win._refresh_busy())

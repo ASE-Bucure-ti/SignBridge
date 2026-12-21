@@ -16,7 +16,7 @@ echo ========================================
 echo.
 
 set "SIGN_HELPER=%~dp0sign-artifact.bat"
-set "INSTALLER_PATH=%~dp0..\..\installers\windows\SignBridge-Setup-1.1.0.exe"
+set "INSTALLER_PATH=%~dp0..\..\installers\windows\SignBridge-Setup-1.1.1.exe"
 
 REM ── Locate Inno Setup compiler ────────────────────────────────────────
 set "ISCC="
@@ -51,7 +51,7 @@ if not "%SIGNBRIDGE_SIGNING%"=="0" (
             exit /b 1
         )
     )
-    "%~dp0..\..\dist\SignBridge\SignBridge.exe" --version | findstr /x /c:"SignBridge v1.1.0" >nul
+    "%~dp0..\..\dist\SignBridge\SignBridge.exe" --version | findstr /x /c:"SignBridge v1.1.1" >nul
     if errorlevel 1 exit /b 1
     if not defined SIGNBRIDGE_SIGNTOOL set "SIGNBRIDGE_SIGNTOOL=signtool"
 )

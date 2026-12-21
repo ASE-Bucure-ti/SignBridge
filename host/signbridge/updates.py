@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from signbridge.config import APP_VERSION, is_frozen, resource_path
 from signbridge.release_keys import RELEASE_NAMESPACE, read_release_pair, verify_sk
+from signbridge.utils.instance import InstanceLock
 from signbridge.utils.logging_setup import get_logger
 
 logger = get_logger("updates")
@@ -178,7 +179,7 @@ def launch_installer(path: Path, system: str) -> subprocess.Popen:
 
 
 class UpdateCheck:
-    """Stage asynchronously. Only the reader lock owner can hand off after Qt exits."""
+    """Keep staging exclusive through handoff, independently of the token reader."""
 
     def __init__(self, directory: Path, public_keys: tuple[bytes, ...], system: str, installed: str):
         self.directory = directory
@@ -186,6 +187,7 @@ class UpdateCheck:
         self.system = system
         self.installed = installed
         self.ready: tuple[Path, Release] | None = None
+        self.staging_lock = InstanceLock("SignBridge.NativeHost.Updater")
 
     def stage(self) -> None:
         try:
@@ -269,5 +271,14 @@ def start_check() -> UpdateCheck | None:
         logger.warning("Missing or invalid release keys; updates disabled for this build")
         return None
     check = UpdateCheck(Path.home() / ".signbridge" / "updates", keys, system, APP_VERSION)
+    # A previous window can still be downloading into the same .part file or
+    # launching setup after returning the reader. Only skip the update, not signing.
+    try:
+        if not check.staging_lock.acquire():
+            logger.info("Another host is handling updates")
+            return None
+    except OSError as exc:
+        logger.warning("Update lock unavailable: %s", exc)
+        return None
     threading.Thread(target=check.stage, name="update-check", daemon=True).start()
     return check

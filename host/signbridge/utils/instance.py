@@ -1,16 +1,28 @@
 """Exclusive access before loading any middleware, across browser processes."""
 
 import os
+from contextlib import suppress
 from pathlib import Path
 
 
 class InstanceLock:
-    """Keep the handle until process exit. No stale PID file after a crash."""
+    """The OS handle is authoritative. The optional per-user PID is diagnostic only."""
 
-    def __init__(self, name: str = "SignBridge.NativeHost") -> None:
+    def __init__(self, name: str = "SignBridge.NativeHost", *, track_owner: bool = False) -> None:
         self.name = name
         self._handle = None
         self._release = None
+        self._pid_path = Path.home() / ".signbridge" / (name + ".pid") if track_owner else None
+
+    def owner_pid(self) -> int | None:
+        """May be stale or absent (crash, older host, installer, other user)."""
+        if self._pid_path is not None:
+            with suppress(OSError, ValueError):
+                with self._pid_path.open("rb") as fp:
+                    value = fp.read(11)
+                if len(value) <= 10 and value.isdigit():
+                    return int(value)
+        return None
 
     def acquire(self) -> bool:
         if self._handle is not None:
@@ -51,9 +63,22 @@ class InstanceLock:
                 raise
             self._handle = fp
             self._release = type(fp).close
+        if self._pid_path is not None:
+            with suppress(OSError):
+                self._pid_path.parent.mkdir(mode=0o700, exist_ok=True)
+                self._pid_path.unlink(missing_ok=True)
+                with self._pid_path.open("x", encoding="ascii") as fp:
+                    fp.write(str(os.getpid()))
         return True
 
     def close(self) -> None:
         if self._handle is not None:
-            self._release(self._handle)
+            # Remove our hint before another process can publish its own.
+            if self._pid_path is not None:
+                with suppress(OSError):
+                    self._pid_path.unlink(missing_ok=True)
+            released = self._release(self._handle)
+            if os.name == "nt" and not released:
+                import ctypes
+                raise ctypes.WinError(ctypes.get_last_error())
             self._handle = None

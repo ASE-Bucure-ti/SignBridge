@@ -115,6 +115,7 @@ class UpdateTests(unittest.TestCase):
         with patch.object(updates, "is_frozen", return_value=True), \
                 patch.object(updates.platform, "system", return_value="Windows"), \
                 patch.object(updates, "resource_path", side_effect=lambda name: self.root / name), \
+                patch.object(updates, "InstanceLock") as lock, \
                 patch.object(updates.threading, "Thread") as worker, \
                 patch.dict(os.environ, SIGNBRIDGE_NO_UPDATE="0"):
             (self.root / "release.pub").write_text(self.public[0].hex())
@@ -125,7 +126,11 @@ class UpdateTests(unittest.TestCase):
                 self.assertIsNone(updates.start_check())
             worker.assert_not_called()
             backup.write_text(self.public[1].hex())
+            lock.return_value.acquire.side_effect = [True, False, OSError("unavailable")]
             self.assertEqual(updates.start_check().public_keys, self.public)
+            self.assertIsNone(updates.start_check())
+            self.assertIsNone(updates.start_check())
+            lock.assert_called_with("SignBridge.NativeHost.Updater")
             worker.return_value.start.assert_called_once()
 
     def test_local_replacement_before_launch(self):

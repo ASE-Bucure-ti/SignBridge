@@ -1,6 +1,7 @@
 """Exercise the real Inno gate and launch flags with a disposable text file only."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,11 +23,14 @@ def main():
         target.mkdir()
         dest = target / "version.txt"
         dest.write_text("1.1.0")
+        image = target / "SignBridge.exe"
+        shutil.copyfile(os.environ["COMSPEC"], image)
         (root / "version.txt").write_text("1.1.1")
         name = "SignBridge.Test." + uuid.uuid4().hex
         script = root / "test.iss"
         script.write_text(fr"""
 #define ReaderGate "Global\{name}"
+#define MyAppExeName "SignBridge.exe"
 [Setup]
 AppId={name}
 AppName=SignBridge Installer Test
@@ -59,6 +63,17 @@ Source: "version.txt"; DestDir: "{{app}}"; Flags: ignoreversion
                     print("Busy: previous installation preserved")
                 finally:
                     holder.communicate("\n", timeout=10)
+            # A mapped image without a reader mutex models a host stuck in teardown.
+            with subprocess.Popen([image, "/d", "/q", "/k", "echo ready"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True) as lingering:
+                try:
+                    assert lingering.stdout.readline().strip() == "ready"
+                    blocked = updates.launch_installer(root / "test.exe", "Windows")
+                    assert blocked.wait(timeout=25) != 0 and dest.read_text() == "1.1.0"
+                    assert lingering.poll() is None
+                    print("Reader free, image in use: previous installation preserved")
+                finally:
+                    lingering.communicate("exit\n", timeout=10)
             allowed = updates.launch_installer(root / "test.exe", "Windows")
             assert allowed.wait(timeout=25) == 0 and dest.read_text() == "1.1.1"
             print("Idle: updated sandbox marker from 1.1.0 to 1.1.1")

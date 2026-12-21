@@ -91,8 +91,10 @@ class SignBridgeWindow(QMainWindow):
         self._refresh_stopped = threading.Event()
         self._closing = False
         self._close_deadline = 0.0
-        self._lock = InstanceLock()
+        self._lock = InstanceLock(track_owner=True)
         self._owns_reader = False
+        self._reader_released = False
+        self._waiting_for_reader = False
         self.update_check = None
         self._session_close_failed = False
         self._wait_started = time.monotonic()
@@ -243,13 +245,17 @@ class SignBridgeWindow(QMainWindow):
         except OSError as exc:
             logger.error("Cannot acquire reader lock: %s", exc)
         if not self._owns_reader:
+            if not self._waiting_for_reader:
+                self._waiting_for_reader = True
+                logger.info("Waiting for reader lock; owner PID hint=%s", self._lock.owner_pid())
             self._status_label.setText("Waiting for the other SignBridge window to close…")
             if self._current_request and time.monotonic() - self._wait_started >= 30:
+                logger.warning("Reader lock timeout; owner PID hint=%s", self._lock.owner_pid())
                 self._finish_pending("INTERNAL_ERROR", "Another SignBridge instance is busy")
             else:
                 QTimer.singleShot(300, self._init_pkcs11)
             return
-        logger.info("Reader lock acquired")
+        logger.info("Reader lock acquired after %.0f ms", (time.monotonic() - self._wait_started) * 1000)
         if self._current_request:
             self._status_label.setText("Detecting tokens…")
         self._refresh_btn.setEnabled(True)
@@ -272,6 +278,20 @@ class SignBridgeWindow(QMainWindow):
 
     def _refresh_busy(self) -> bool:
         return bool(self._refresh_worker and self._refresh_worker.is_alive()) or self._pkcs11.probe_active
+
+    def _release_idle_reader(self) -> None:
+        """Qt thread only. Never unlock a live or uncertain native operation."""
+        if (not self._owns_reader or not self._refresh_stopped.is_set()
+                or self._signing_in_progress or self._session_close_failed or self._refresh_busy()):
+            return
+        try:
+            self._lock.close()
+        except OSError as exc:
+            logger.error("Could not release reader lock: %s", exc)
+            return
+        self._owns_reader = False
+        self._reader_released = True
+        logger.info("Reader lock released; refresh stopped and middleware idle")
 
     def _refresh_tokens(self) -> None:
         """Kick off a background token enumeration (non-blocking)."""
@@ -648,6 +668,9 @@ class SignBridgeWindow(QMainWindow):
         self._cancel_btn.setEnabled(False)
         self._signing_in_progress = False
         self._current_request = None
+        # The worker emits completion after session.close(). The result window,
+        # Qt teardown and DLL shutdown must not delay the next browser request.
+        self._release_idle_reader()
         self._update_ui_state()
 
         # Auto-close after delay
@@ -766,14 +789,16 @@ class SignBridgeWindow(QMainWindow):
                 event.ignore()
                 return
             logger.error("Unresponsive reader at shutdown after grace period")
-        logger.info("Closing host; reader lock held=%s", self._owns_reader)
+        self._release_idle_reader()
+        logger.info("Closing host; reader lock held=%s, released=%s, session close failed=%s",
+                    self._owns_reader, self._reader_released, self._session_close_failed)
         super().closeEvent(event)
 
     def handoff_update(self) -> None:
-        if (self._closing and self._owns_reader and self.update_check
-                and not self._signing_in_progress and not self._session_close_failed
-                and not self._refresh_busy()):
-            self.update_check.handoff()
+        if self._closing and self._reader_released and self.update_check:
+            logger.info("Checking for staged update after reader release")
+            check, self.update_check = self.update_check, None
+            check.handoff()
 
     def _flash_window(self) -> None:
         """Flash the window and bring it to front."""
@@ -821,6 +846,7 @@ def run_gui() -> None:
     window.show()
 
     code = app.exec()
+    logger.info("Qt event loop returned; code=%s", code)
     if code == 0:
         window.handoff_update()
     # Hard-exit: the stdin native-messaging thread is typically blocked inside
@@ -828,6 +854,7 @@ def run_gui() -> None:
     # then hits "_enter_buffered_busy" → fatal abort → macOS crash dialog after
     # every successful sign / cancel. Skip interpreter teardown.
     try:
+        logger.info("Host exit requested; shutting down logging")
         logging.shutdown()
     except Exception:
         pass
