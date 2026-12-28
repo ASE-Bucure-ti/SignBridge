@@ -115,12 +115,34 @@ Testați atât un cont nou, cât și unul care a folosit versiunea personală:
 fără a șterge profiluri sau configurații neasociate. `/CURRENTUSER` păstrează
 înregistrarea în HKCU și manifestele în `%LOCALAPPDATA%\SignBridge`.
 
-Pe macOS, folosiți `./build_macos.sh`, apoi
-`./packagers/macos/build-installer.sh --sign` cu identitățile Developer ID
-Application/Installer și profilul `notarytool` configurate. Verificați arhitectura
-executabilului și a bibliotecilor cu `lipo -archs`; nu distribuiți un pachet
-specific unei arhitecturi ca pachet universal. Testați Gatekeeper și instalarea
-pe un Mac curat. CI-ul de build este pentru teste, fără privilegii de publicare.
+### macOS 14 sau mai nou, Apple Silicon
+
+Rulați `./build_macos.sh` pe un Mac ARM64 cu Xcode și Python 3.12. Scriptul
+folosește un Python portabil în `build/` pentru a nu redistribui biblioteci
+Homebrew care cer versiunea de macOS de pe stația de build. Rulați
+`./packagers/macos/build-installer.sh` pentru verificarea locală fără certificate.
+Nu distribuiți pachetul de test din CI.
+
+Pentru producție, configurați `DEVELOPER_ID_APP`, `DEVELOPER_ID_INST`,
+`APPLE_TEAM_ID` și `NOTARY_PROFILE` (profil `notarytool` în Keychain), apoi
+rulați `./packagers/macos/build-installer.sh --sign`. Scriptul verifică și
+conținutul pachetului extras, permisiunile din BOM și protocolul pe stdio.
+
+Testați **același pachet semnat și notarizat** pe un cont Standard curat:
+
+1. Deschideți `.pkg` în Finder și autorizați instalarea pentru toți utilizatorii
+   cu un administrator. Nu trebuie pornită aplicația manual. Installer depune
+   direct `SignBridge.app` în `/Applications` și manifestele în `/Library`;
+   nu rulează scripturi și nu modifică profilurile. Înregistrările personale
+   din versiuni vechi pot avea prioritate; remedierea lor revine suportului IT.
+2. Reporniți browserul cu extensia oficială și semnați două documente de test
+   consecutiv, fără `sudo`. Browserul pornește `SignBridgeHost`, nu aplicația
+   de administrare. Verificați și anularea unei cereri.
+3. În Aplicații → SignBridge verificați mai întâi că puteți renunța, apoi
+   alegeți **Dezinstalează** și confirmați ca administrator. Verificați că
+   aplicația, cele trei înregistrări și chitanța `com.ase.signbridge` au
+   dispărut. Mutarea în Coș nu șterge înregistrările. Extensia și datele
+   utilizatorului rămân intacte. Reinstalați același pachet și retestați.
 
 ## 3. Aprobare și publicare
 

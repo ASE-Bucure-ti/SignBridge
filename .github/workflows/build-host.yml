@@ -123,17 +123,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build PyInstaller bundle
+      - name: Build and validate the Apple Silicon installer
         run: |
-          chmod +x build_macos.sh
+          # Reproduce the restrictive umask of the signing workstation.
+          umask 077
           ./build_macos.sh
-          test "$(./dist/SignBridge/SignBridge --version)" = "$(./venv/bin/python -m signbridge --version)"
+          test "$(./dist/SignBridge.app/Contents/MacOS/SignBridgeHost --version)" = "$(./build/macos-venv/bin/python -m signbridge --version)"
           ./packagers/macos/build-installer.sh
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SignBridge-macos
+          name: SignBridge-macos-arm64-unsigned
           retention-days: 3
-          path: host/dist/SignBridge/
+          path: host/installers/macos/*.pkg
           if-no-files-found: error

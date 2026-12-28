@@ -141,7 +141,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="SignBridge",
+    name="SignBridgeHost" if system == "Darwin" else "SignBridge",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -159,3 +159,22 @@ coll = COLLECT(
     upx_exclude=[],
     name="SignBridge",
 )
+
+if system == "Darwin":
+    from signbridge.config import APP_VERSION
+
+    # Keep the browser's stdio executable separate from the small Finder
+    # entry point. BUNDLE arranges Qt, Python, resources and symlinks for macOS.
+    app = BUNDLE(
+        coll,
+        name="SignBridge.app",
+        icon="build/SignBridge.icns",
+        bundle_identifier="com.ase.signbridge",
+        version=APP_VERSION,
+        info_plist={
+            "CFBundleDisplayName": "SignBridge",
+            "CFBundleVersion": APP_VERSION,
+            "LSBackgroundOnly": False,
+            "NSHighResolutionCapable": True,
+        },
+    )
