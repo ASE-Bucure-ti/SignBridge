@@ -149,15 +149,8 @@ class SignBridgeWindow(QMainWindow):
         )
         token_row.addWidget(self._token_combo, stretch=1)
 
-        self._scan_all = QCheckBox("Scan all readers")
-        self._scan_all.setToolTip(
-            "Look for other signing devices, including RO eID, even when a token is already available."
-        )
-        self._scan_all.toggled.connect(self._refresh_tokens)
-        token_row.addWidget(self._scan_all)
-
         self._refresh_btn = QPushButton("⟳ Refresh")
-        self._refresh_btn.setFixedWidth(90)
+        self._refresh_btn.setMinimumWidth(90)
         self._refresh_btn.clicked.connect(self._refresh_tokens)
         token_row.addWidget(self._refresh_btn)
         token_layout.addLayout(token_row)
@@ -172,6 +165,12 @@ class SignBridgeWindow(QMainWindow):
         self._token_combo.currentIndexChanged.connect(self._pin_input.clear)
         pin_row.addWidget(self._pin_input)
         pin_row.addStretch()
+        self._scan_all = QCheckBox("Scan all readers")
+        self._scan_all.setToolTip(
+            "Look for other signing devices, including RO eID, even when a token is already available."
+        )
+        self._scan_all.toggled.connect(self._refresh_tokens)
+        pin_row.addWidget(self._scan_all)
         token_layout.addLayout(pin_row)
 
         root_layout.addWidget(token_group)
@@ -327,10 +326,10 @@ class SignBridgeWindow(QMainWindow):
 
             # A second provider can hang in C_GetSlotList even when the first
             # returned a usable token. A timed-out native call cannot be cancelled.
-            self._pkcs11.iter_token_slots(
-                on_update=collect,
-                should_pause=lambda: self._refresh_stopped.is_set() or (not scan_all and bool(signing_slots)),
-            )
+            def should_pause() -> bool:
+                return self._refresh_stopped.is_set() or (not scan_all and bool(signing_slots))
+
+            self._pkcs11.iter_token_slots(on_update=collect, should_pause=should_pause)
             if self._refresh_stopped.is_set():
                 return
             if self._pkcs11.probe_active:
