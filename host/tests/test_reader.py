@@ -141,6 +141,66 @@ class WindowTests(unittest.TestCase):
 
         return SimpleNamespace(label="SIMULATED", open=open_session)
 
+    def add_eid(self):
+        self.wait_for(lambda: not self.win._refresh_busy())
+        library = Mock()
+        library.get_slots.return_value = [
+            SimpleNamespace(slot_id=1, get_token=lambda: SimpleNamespace(label="ADVANCED SIGNATURE PIN"))
+        ]
+        self.manager._libs.append(("IDEMIA RO eID", library, ""))
+        return library
+
+    def test_auto_refresh_and_sign_do_not_start_blocking_second_reader(self):
+        eid = self.add_eid()
+        eid.get_slots.side_effect = lambda **kw: self.release.wait(5) and []
+        w = self.win
+        reads = len(self.read_threads)
+        w._refresh_btn.click()
+        self.wait_for(lambda: len(self.read_threads) > reads and not w._refresh_busy())
+        w._refresh_timer.start(40)
+        self.wait_for(lambda: len(self.read_threads) > reads + 1)
+        w._pin_input.setText("simulated")
+        w._sign_btn.click()
+        self.wait_for(lambda: "done" in self.timeline)
+        eid.get_slots.assert_not_called()
+        self.assertFalse(w._scan_all.isEnabled())
+        self.assertIn("closed", self.timeline)
+        self.callback.assert_not_called()
+
+    def test_auto_discovery_falls_back_to_eid_without_a_signing_token(self):
+        eid = self.add_eid()
+        w = self.win
+        self.detected = False
+        w._refresh_btn.click()
+        self.wait_for(lambda: w._token_combo.currentData().vendor == "IDEMIA RO eID")
+        self.assertTrue(w._sign_btn.isEnabled())
+        self.detected = True
+        self.slot.get_token = lambda: SimpleNamespace(label="PKI Application (User PIN)")
+        self.wait_for(lambda: not w._refresh_busy())
+        w._refresh_btn.click()
+        self.wait_for(lambda: eid.get_slots.call_count == 2 and not w._refresh_busy())
+        self.assertEqual(w._token_combo.count(), 1)
+        self.assertEqual(w._token_combo.currentData().vendor, "IDEMIA RO eID")
+
+    def test_opt_in_preserves_selection_but_never_transfers_pin(self):
+        eid = self.add_eid()
+        w = self.win
+        w._scan_all.click()
+        self.wait_for(lambda: w._token_combo.count() == 2)
+        w._pin_input.setText("first")
+        w._token_combo.setCurrentIndex(1)
+        self.assertEqual(w._pin_input.text(), "")
+        w._pin_input.setText("second")
+        w._refresh_timer.start(40)
+        self.wait_for(lambda: eid.get_slots.call_count >= 3 and not w._refresh_busy())
+        w._refresh_timer.stop()
+        self.assertEqual(w._token_combo.currentData().vendor, "IDEMIA RO eID")
+        self.assertEqual(w._pin_input.text(), "second")
+        w._scan_all.click()
+        self.wait_for(lambda: w._token_combo.count() == 1)
+        self.assertEqual(w._token_combo.currentData().vendor, "test")
+        self.assertEqual(w._pin_input.text(), "")
+
     def test_hotplug_before_click_and_drain_in_flight(self):
         w = self.win
         self.assertEqual(w._refresh_timer.interval(), 5000)

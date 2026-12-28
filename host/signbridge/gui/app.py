@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
+    QCheckBox,
     QComboBox,
     QLineEdit,
     QPushButton,
@@ -148,6 +149,13 @@ class SignBridgeWindow(QMainWindow):
         )
         token_row.addWidget(self._token_combo, stretch=1)
 
+        self._scan_all = QCheckBox("Scan all readers")
+        self._scan_all.setToolTip(
+            "Look for other signing devices, including RO eID, even when a token is already available."
+        )
+        self._scan_all.toggled.connect(self._refresh_tokens)
+        token_row.addWidget(self._scan_all)
+
         self._refresh_btn = QPushButton("⟳ Refresh")
         self._refresh_btn.setFixedWidth(90)
         self._refresh_btn.clicked.connect(self._refresh_tokens)
@@ -161,6 +169,7 @@ class SignBridgeWindow(QMainWindow):
         self._pin_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._pin_input.setPlaceholderText("Enter token PIN")
         self._pin_input.setMaximumWidth(250)
+        self._token_combo.currentIndexChanged.connect(self._pin_input.clear)
         pin_row.addWidget(self._pin_input)
         pin_row.addStretch()
         token_layout.addLayout(pin_row)
@@ -272,6 +281,7 @@ class SignBridgeWindow(QMainWindow):
         self._refresh_stopped.set()
         self._refresh_timer.stop()
         self._refresh_btn.setEnabled(False)
+        self._scan_all.setEnabled(False)
         self._token_combo.setEnabled(False)
         self._pin_input.setEnabled(False)
         self._sign_btn.setEnabled(False)
@@ -298,35 +308,38 @@ class SignBridgeWindow(QMainWindow):
         if not self._owns_reader or self._refresh_stopped.is_set() or self._refresh_busy():
             return
         self._refresh_worker = threading.Thread(
-            target=self._token_refresh_worker, daemon=True, name="token-refresh"
+            target=self._token_refresh_worker, args=(self._scan_all.isChecked(),),
+            daemon=True, name="token-refresh",
         )
         self._refresh_worker.start()
 
-    def _token_refresh_worker(self) -> None:
-        """Background thread: enumerate PKCS#11 slots vendor-by-vendor.
-
-        Vendors are probed sequentially (parallel PKCS#11 on one PC/SC stack
-        deadlocks).  After each vendor we emit the cumulative signing slots so
-        a fast library (SafeNet) populates the combo immediately while a slow
-        one (IDEMIA / CEI) continues in the background.
-        """
+    def _token_refresh_worker(self, scan_all: bool) -> None:
+        """Stop at the first provider with signing slots unless the user opted in."""
         try:
-
             if not self._pkcs11.is_loaded:
                 self._pkcs11.load()
 
-            def _emit(all_slots: list[TokenSlot]) -> None:
-                if not self._refresh_stopped.is_set():
-                    self._signals.tokens_refreshed.emit(
-                        [s for s in all_slots if self._is_signing_slot(s)]
-                    )
+            signing_slots: list[TokenSlot] = []
 
+            def collect(all_slots: list[TokenSlot]) -> None:
+                nonlocal signing_slots
+                signing_slots = [s for s in all_slots if self._is_signing_slot(s)]
+
+            # A second provider can hang in C_GetSlotList even when the first
+            # returned a usable token. A timed-out native call cannot be cancelled.
             self._pkcs11.iter_token_slots(
-                on_update=_emit,
-                should_pause=self._refresh_stopped.is_set,
+                on_update=collect,
+                should_pause=lambda: self._refresh_stopped.is_set() or (not scan_all and bool(signing_slots)),
             )
+            if self._refresh_stopped.is_set():
+                return
             if self._pkcs11.probe_active:
+                self._signals.tokens_refreshed.emit([])
                 self._signals.refresh_error.emit("Token reader is not responding. Please retry later.")
+            else:
+                # Publish a complete snapshot. A partial list would reset a
+                # selected eID to SafeNet on each automatic refresh.
+                self._signals.tokens_refreshed.emit(signing_slots)
         except Exception as exc:
             logger.warning("Token refresh error: %s", exc)
             self._signals.refresh_error.emit(str(exc))
@@ -359,6 +372,9 @@ class SignBridgeWindow(QMainWindow):
                 restored = True
 
         self._token_combo.blockSignals(False)
+        if prev_key is not None and not restored:
+            # Never carry a PIN to another device after removal or a mode change.
+            self._pin_input.clear()
         self._update_ui_state()
 
     def _selected_token_key(self) -> tuple[str, int, str] | None:

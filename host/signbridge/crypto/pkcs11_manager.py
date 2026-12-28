@@ -226,12 +226,9 @@ class PKCS11Manager:
         Enumerate vendors **one after another** (not in parallel — concurrent
         PKCS#11 against the same PC/SC reader deadlocks).
 
-        After each vendor, *on_update* is invoked with the cumulative slot
-        list so the UI can show SafeNet tokens immediately while a slower
-        library (e.g. IDEMIA) is still probing.
-
-        If *should_pause* returns True (e.g. signing in progress), remaining
-        vendors are deferred so we do not fight an active token session.
+        After each vendor, *on_update* receives the cumulative slot list.
+        Before each probe, *should_pause* lets callers stop when a suitable
+        token is found or a sign/close action has stopped discovery.
         """
         self._ensure_loaded()
         all_slots: list[TokenSlot] = []
@@ -243,9 +240,8 @@ class PKCS11Manager:
                 break
             if should_pause is not None and should_pause():
                 logger.info(
-                    "Deferring remaining PKCS#11 probes (session busy); "
-                    "have %d slot(s) so far",
-                    len(all_slots),
+                    "Stopping discovery before [%s]; have %d slot(s) so far",
+                    vendor_name, len(all_slots),
                 )
                 break
 
